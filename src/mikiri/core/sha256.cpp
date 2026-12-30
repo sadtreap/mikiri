@@ -3,6 +3,24 @@
 #include <algorithm>
 #include <cstring>
 
+#if !defined(__EMSCRIPTEN__) && !defined(_M_ARM64EC) && \
+    ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))) || defined(_M_X64))
+#define MIKIRI_X86_SHA
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#elif defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__linux__) || defined(__ARM_FEATURE_SHA2))
+#define MIKIRI_ARM_SHA
+#include <arm_neon.h>
+#if !defined(__ARM_FEATURE_SHA2)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
+#endif
+
 namespace mikiri {
 namespace {
 
@@ -21,12 +39,17 @@ uint32_t rotate_right(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32 - n));
 }
 
-}  // namespace
+using State = std::array<uint32_t, 8>;
 
-void Sha256::compress(const uint8_t* block) {
-    uint32_t w[64]{};
+#if defined(MIKIRI_X86_SHA) && !defined(_MSC_VER)
+__attribute__((always_inline))
+#endif
+inline void scalar_block(State& state, const uint8_t* block) {
+    uint32_t w[64];
     for (int i = 0; i < 16; ++i) {
-        for (int j = 0; j < 4; ++j) w[i] = (w[i] << 8) | block[4 * i + j];
+        const auto* p = block + i * 4;
+        w[i] = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16)
+             | (static_cast<uint32_t>(p[2]) << 8) | p[3];
     }
     for (int i = 16; i < 64; ++i) {
         const uint32_t x = w[i - 15], y = w[i - 2];
@@ -34,7 +57,12 @@ void Sha256::compress(const uint8_t* block) {
         const uint32_t s1 = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    auto [a, b, c, d, e, f, g, h] = state_;
+    auto [a, b, c, d, e, f, g, h] = state;
+#if defined(MIKIRI_X86_SHA) && defined(__GNUC__)
+#pragma GCC unroll 64
+#elif defined(__GNUC__)
+#pragma GCC unroll 8
+#endif
     for (int i = 0; i < 64; ++i) {
         const uint32_t sum1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
         const uint32_t sum0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22);
@@ -50,10 +78,136 @@ void Sha256::compress(const uint8_t* block) {
         a = t1 + t2;
     }
     const uint32_t result[] = {a, b, c, d, e, f, g, h};
-    for (int i = 0; i < 8; ++i) state_[i] += result[i];
+    for (int i = 0; i < 8; ++i) state[i] += result[i];
+}
+
+#if defined(MIKIRI_X86_SHA)
+#if !defined(_MSC_VER) || defined(__clang__)
+__attribute__((target("sha,ssse3")))
+#endif
+void sha_blocks(State& state, const uint8_t* p, size_t blocks) {
+    auto abef = _mm_set_epi32(state[0], state[1], state[4], state[5]);
+    auto cdgh = _mm_set_epi32(state[2], state[3], state[6], state[7]);
+    const auto reverse = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    for (; blocks; --blocks, p += 64) {
+        const auto saved_a = abef;
+        const auto saved_c = cdgh;
+        __m128i w[4];
+        for (int i = 0; i < 4; ++i) {
+            const auto data = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i * 16));
+            w[i] = _mm_shuffle_epi8(data, reverse);
+        }
+        for (int i = 0; i < 64; i += 4) {
+            const auto wk = _mm_add_epi32(w[0], _mm_loadu_si128(reinterpret_cast<const __m128i*>(K + i)));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0x0e));
+            if (i < 48) {
+                const auto first = _mm_sha256msg1_epu32(w[0], w[1]);
+                const auto prev = _mm_alignr_epi8(w[3], w[2], 4);
+                w[0] = _mm_sha256msg2_epu32(_mm_add_epi32(first, prev), w[3]);
+            }
+            const auto next = w[0];
+            w[0] = w[1];
+            w[1] = w[2];
+            w[2] = w[3];
+            w[3] = next;
+        }
+        abef = _mm_add_epi32(abef, saved_a);
+        cdgh = _mm_add_epi32(cdgh, saved_c);
+    }
+    const auto abcd = _mm_shuffle_epi32(_mm_unpackhi_epi64(abef, cdgh), 0xb1);
+    const auto efgh = _mm_shuffle_epi32(_mm_unpacklo_epi64(abef, cdgh), 0xb1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data()), abcd);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data() + 4), efgh);
+}
+
+bool has_sha() {
+#if defined(_MSC_VER)
+    int regs[4];
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return false;
+    __cpuidex(regs, 1, 0);
+    if (!(regs[2] & (1 << 9))) return false;
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & (1 << 29)) != 0;
+#else
+    unsigned a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) &&
+           __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 29));
+#endif
+}
+#elif defined(MIKIRI_ARM_SHA)
+#if !defined(__ARM_FEATURE_SHA2)
+#if defined(__clang__)
+__attribute__((target("sha2")))
+#else
+__attribute__((target("+crypto")))
+#endif
+#endif
+void sha_blocks(State& state, const uint8_t* p, size_t blocks) {
+    auto abcd = vld1q_u32(state.data());
+    auto efgh = vld1q_u32(state.data() + 4);
+    for (; blocks; --blocks, p += 64) {
+        const auto saved_a = abcd;
+        const auto saved_e = efgh;
+        uint32x4_t w[4];
+        for (int i = 0; i < 4; ++i) {
+            w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i * 16)));
+        }
+        for (int i = 0; i < 64; i += 4) {
+            const auto wk = vaddq_u32(w[0], vld1q_u32(K + i));
+            const auto prev = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, prev, wk);
+            if (i < 48) w[0] = vsha256su1q_u32(vsha256su0q_u32(w[0], w[1]), w[2], w[3]);
+            const auto next = w[0];
+            w[0] = w[1];
+            w[1] = w[2];
+            w[2] = w[3];
+            w[3] = next;
+        }
+        abcd = vaddq_u32(abcd, saved_a);
+        efgh = vaddq_u32(efgh, saved_e);
+    }
+    vst1q_u32(state.data(), abcd);
+    vst1q_u32(state.data() + 4, efgh);
+}
+
+bool has_sha() {
+#if defined(__ARM_FEATURE_SHA2)
+    return true;
+#else
+    return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+#endif
+}
+#endif
+
+#if defined(MIKIRI_X86_SHA) && !defined(_MSC_VER)
+__attribute__((target("bmi2")))
+void bmi2_blocks(State& state, const uint8_t* p, size_t blocks) {
+    for (; blocks; --blocks, p += 64) scalar_block(state, p);
+}
+#endif
+
+void compress_blocks(State& state, const uint8_t* p, size_t blocks) {
+#if defined(MIKIRI_X86_SHA) || defined(MIKIRI_ARM_SHA)
+    static const bool hardware = has_sha();
+    if (hardware) return sha_blocks(state, p, blocks);
+#endif
+#if defined(MIKIRI_X86_SHA) && !defined(_MSC_VER)
+    if (__builtin_cpu_supports("bmi2")) return bmi2_blocks(state, p, blocks);
+#endif
+    for (; blocks; --blocks, p += 64) scalar_block(state, p);
+}
+
+}
+
+void Sha256::compress(const uint8_t* block) {
+    compress_blocks(state_, block, 1);
 }
 
 void Sha256::update(const void* data, size_t bytes) {
+    if (bytes == 0) return;
     auto src = static_cast<const uint8_t*>(data);
     const size_t used = bytes_ % 64;
     bytes_ += bytes;
@@ -64,10 +218,11 @@ void Sha256::update(const void* data, size_t bytes) {
         src += take;
         bytes -= take;
     }
-    while (bytes >= 64) {
-        compress(src);
-        src += 64;
-        bytes -= 64;
+    if (bytes >= 64) {
+        const size_t blocks = bytes / 64;
+        compress_blocks(state_, src, blocks);
+        src += blocks * 64;
+        bytes -= blocks * 64;
     }
     if (bytes) std::memcpy(buffer_.data(), src, bytes);
 }

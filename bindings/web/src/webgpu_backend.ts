@@ -11,7 +11,6 @@ import {
   type MikiriManifest,
   type ParsedMikiriPackage,
   type TensorRecord,
-  packBf16AsU32,
 } from "./safetensors.ts";
 
 // Minimal structural WebGPU types so this module typechecks cleanly with or without @webgpu/types.
@@ -19,14 +18,20 @@ export interface GpuAdapterLike {
   requestDevice(desc?: Record<string, unknown>): Promise<GpuDeviceLike>;
 }
 export interface GpuDeviceLike {
+  pushErrorScope?(filter: "out-of-memory" | "validation" | "internal"): void;
+  popErrorScope?(): Promise<{ message: string } | null>;
   createShaderModule(desc: { code: string }): unknown;
-  createComputePipeline(desc: { layout: "auto"; compute: { module: unknown; entryPoint: string } }): GpuPipelineLike;
+  createComputePipeline(desc: {
+    layout: "auto";
+    compute: { module: unknown; entryPoint: string; constants?: Record<string, number> };
+  }): GpuPipelineLike;
   createBuffer(desc: { size: number; usage: number; mappedAtCreation?: boolean }): GpuBufferLike;
-  createBindGroup(desc: { layout: unknown; entries: Array<{ binding: number; resource: { buffer: GpuBufferLike } }> }): unknown;
+  createBindGroup(desc: { layout: unknown; entries: Array<{ binding: number; resource: { buffer: GpuBufferLike; offset?: number; size?: number } }> }): unknown;
   createCommandEncoder(): GpuCommandEncoderLike;
   queue: {
     writeBuffer(buffer: GpuBufferLike, offset: number, data: BufferSource): void;
     submit(commands: unknown[]): void;
+    onSubmittedWorkDone?(): Promise<void>;
   };
   destroy(): void;
 }
@@ -58,6 +63,46 @@ const GPU_USAGE_COPY_DST = 0x0008;
 const GPU_USAGE_UNIFORM = 0x0040;
 const GPU_USAGE_STORAGE = 0x0080;
 const GPU_MAP_READ = 0x0001;
+
+function shaderModules(device: GpuDeviceLike, source: string) {
+  const parts = source.split(/(?=^struct Mikiri\w+Params\s*\{)/m);
+  const functions = new Map<string, number>();
+  for (let i = 1; i < parts.length; ++i) {
+    for (const match of parts[i].matchAll(/\bfn\s+(\w+)\s*\(/g)) functions.set(match[1], i);
+  }
+  const modules = new Map<number, unknown>();
+  return (entry: string) => {
+    const id = functions.get(entry) ?? 0;
+    if (!modules.has(id)) {
+      const code = id ? parts[0] + parts[id] : source;
+      modules.set(id, device.createShaderModule({ code }));
+    }
+    return modules.get(id);
+  };
+}
+
+async function checked<T>(device: GpuDeviceLike, submit: () => T | Promise<T>): Promise<T> {
+  if (!device.pushErrorScope || !device.popErrorScope) return submit();
+  device.pushErrorScope("internal");
+  device.pushErrorScope("out-of-memory");
+  device.pushErrorScope("validation");
+  let work: T | Promise<T>;
+  try {
+    work = submit();
+  } catch (error) {
+    work = Promise.reject(error);
+  }
+  const [result, validation, memory, internal] = await Promise.allSettled([
+    work, device.popErrorScope(), device.popErrorScope(), device.popErrorScope(),
+  ]);
+  if (memory.status === "rejected" || validation.status === "rejected" || internal.status === "rejected") {
+    throw new Error("mikiri: could not verify WebGPU submission");
+  }
+  const error = memory.value ?? validation.value ?? internal.value;
+  if (error) throw new Error(`mikiri: WebGPU submission failed: ${error.message}`);
+  if (result.status === "rejected") throw result.reason;
+  return result.value;
+}
 
 export function softmaxInplace(arr: Float32Array, offset: number, len: number): void {
   let maxV = -Infinity;
@@ -101,6 +146,8 @@ export interface MikiriComputeRing {
 
 export const logAlpha = Math.log(Math.fround(0.003));
 
+export type ForwardSelection = "all" | "last" | "history";
+
 export interface MikiriComputeBackend {
   readonly kind: "webgpu" | "wasm" | "reference";
   readonly manifest: MikiriManifest;
@@ -111,6 +158,7 @@ export interface MikiriComputeBackend {
     legalMasks: Uint8Array,
     frames: number,
     withOutcome: boolean,
+    results?: ForwardSelection,
   ): Promise<ForwardOutput>;
   probe(
     parentRing: MikiriComputeRing,
@@ -118,9 +166,13 @@ export interface MikiriComputeBackend {
     legalMasks: Uint8Array,
     frames: number,
     withOutcome: boolean,
+    results?: ForwardSelection,
   ): Promise<ForwardOutput>;
   destroy(): void;
 }
+
+const history = Symbol("history");
+const releasePlans = Symbol("releasePlans");
 
 export class WebGpuRing implements MikiriComputeRing {
   public position = 0;
@@ -128,6 +180,8 @@ export class WebGpuRing implements MikiriComputeRing {
   public readonly kvBuffer: GpuBufferLike;
   private readonly device: GpuDeviceLike;
   private readonly byteSize: number;
+  [history]: { valid: boolean; pending?: Promise<boolean> } = { valid: true };
+  [releasePlans]?: (ring: WebGpuRing) => void;
 
   constructor(device: GpuDeviceLike, byteSize: number) {
     this.device = device;
@@ -139,12 +193,16 @@ export class WebGpuRing implements MikiriComputeRing {
   }
 
   public reset(): void {
+    this[history] = { valid: true };
     this.position = 0;
     this.validLength = 0;
   }
 
   public clone(): WebGpuRing {
+    if (!this[history].valid) throw new Error("mikiri: reset WebGPU ring after failed submission");
     const copy = new WebGpuRing(this.device, this.byteSize);
+    copy[releasePlans] = this[releasePlans];
+    copy[history].pending = this[history].pending;
     copy.position = this.position;
     copy.validLength = this.validLength;
     const enc = this.device.createCommandEncoder();
@@ -154,6 +212,8 @@ export class WebGpuRing implements MikiriComputeRing {
   }
 
   public destroy(): void {
+    this[releasePlans]?.(this);
+    this[releasePlans] = undefined;
     this.kvBuffer.destroy();
   }
 }
@@ -178,6 +238,396 @@ export const REQUIRED_WGSL_ENTRY_POINTS = [
   "outcome_q_prep",
 ] as const;
 
+type Kernel = (typeof REQUIRED_WGSL_ENTRY_POINTS)[number] | "gemm_tall";
+type Param = number | "position" | "validLength";
+
+const GEMM_BIAS = 1;
+const GEMM_RELU2 = 2;
+const GEMM_RESIDUAL = 4;
+
+function floatBits(value: number): number {
+  return new Uint32Array(new Float32Array([value]).buffer)[0];
+}
+
+class ForwardPlan {
+  readonly ring: WebGpuRing;
+  readonly frames: number;
+  readonly withOutcome: boolean;
+  readonly byteSize: number;
+  readonly outputFrames: number;
+  private readonly device: GpuDeviceLike;
+  private readonly owned: GpuBufferLike[];
+  private readonly positions: number[] = [];
+  private readonly lengths: number[] = [];
+  private readonly steps: Array<{
+    pipeline: GpuPipelineLike;
+    group: unknown;
+    x: number;
+    y: number;
+  }> = [];
+  private readonly copies: Array<{ src: GpuBufferLike; bytes: number }> = [];
+  private readonly inputs: Int32Array<ArrayBuffer>;
+  private readonly masks: Uint32Array<ArrayBuffer>;
+  private readonly inputBuffer: GpuBufferLike;
+  private readonly maskBuffer: GpuBufferLike | null;
+  private readonly maskStart: number;
+  private readonly uniformBuffer: GpuBufferLike;
+  private readonly params: Uint32Array<ArrayBuffer>;
+  private readonly readback: GpuBufferLike | null;
+  private readonly commitStart: number;
+  private readonly ringCapacity: number;
+
+  constructor(
+    device: GpuDeviceLike, pipelines: Map<string, GpuPipelineLike>, weights: Map<string, GpuBufferLike>,
+    zero: GpuBufferLike, red: GpuBufferLike, manifest: MikiriManifest, ring: WebGpuRing,
+    frames: number, withOutcome: boolean, outputFrames: number, fused: boolean, owned: GpuBufferLike[],
+  ) {
+    this.device = device;
+    this.owned = owned;
+    this.ring = ring;
+    this.frames = frames;
+    this.withOutcome = withOutcome;
+    this.outputFrames = outputFrames;
+    const a = manifest.actor;
+    const o = withOutcome && outputFrames ? manifest.outcome : null;
+    const rows = frames * a.keys;
+    const outputRows = outputFrames * a.keys;
+    const first = frames - outputFrames;
+    this.maskStart = first * a.actions;
+    const tq = a.temporal_heads * a.temporal_head_dim;
+    const tkv = a.temporal_kv_heads * a.temporal_head_dim;
+    const sd = a.spatial_heads * a.spatial_head_dim;
+    const ringCap = Math.max(1, a.window - 1);
+    this.ringCapacity = ringCap;
+    const width = Math.max(a.width, o?.width ?? 0);
+    const rms = floatBits(a.rms_eps);
+    const rope = floatBits(a.rope_base);
+    const bf16 = manifest.matrix_dtype === "bf16";
+    const weight = (name: string) => weights.get(name)!;
+    const alloc = (elements: number) => this.buffer(Math.ceil(elements / 4) * 16,
+      GPU_USAGE_STORAGE | GPU_USAGE_COPY_SRC | GPU_USAGE_COPY_DST);
+    const groups = (n: number) => Math.ceil(n / 64);
+    const queries = (n: number) => fused ? Math.min(n, 65535) : groups(n);
+    const headsPerKV = a.temporal_heads / a.temporal_kv_heads;
+    const temporalGroups = fused ? a.temporal_kv_heads * Math.ceil(headsPerKV / 2) : a.temporal_heads;
+
+    const uniforms: number[] = [];
+    const records: Array<{
+      kernel: Kernel;
+      bindings: (GpuBufferLike | null)[];
+      offset: number;
+      size: number;
+      x: number;
+      y: number;
+    }> = [];
+    const offsets = new Map<string, number>();
+    const dispatch = (kernel: Kernel, args: Param[], bindings: (GpuBufferLike | null)[], x: number, y = 1) => {
+      if (x > 65535 || y > 65535) throw new RangeError(`mikiri: ${kernel} exceeds WebGPU workgroup limit`);
+      const key = args.join(",");
+      let start = offsets.get(key);
+      if (start === undefined) {
+        start = uniforms.length;
+        offsets.set(key, start);
+        for (const arg of args) {
+          if (arg === "position") this.positions.push(uniforms.length);
+          if (arg === "validLength") this.lengths.push(uniforms.length);
+          uniforms.push(typeof arg === "number" ? arg : 0);
+        }
+        while (uniforms.length % 64) uniforms.push(0);
+      }
+      records.push({ kernel, bindings, offset: start * 4, size: args.length * 4, x, y });
+    };
+
+    this.inputs = new Int32Array(rows * a.slots);
+    this.masks = new Uint32Array(outputFrames * a.actions);
+    this.inputBuffer = alloc(this.inputs.length);
+    this.maskBuffer = outputFrames ? alloc(this.masks.length) : null;
+    let actor = alloc(rows * a.width);
+    const decoder = o ? alloc(outputRows * o.width) : null;
+    const classes = o?.ending_classes ?? 1;
+    const swiglu = o?.ffn_kind === "swiglu";
+    const ot = o ? o.opponents * o.tile_danger_classes : 0;
+    const norm = alloc(Math.max(rows * Math.max(a.width, sd, tq), outputRows * (o?.width ?? 0),
+      outputFrames * a.tile_keys * Math.max(a.tile_families * classes, 2 * ot)));
+    const qkv = alloc(Math.max(rows * Math.max(3 * sd, tq + 2 * tkv, a.ffn_width),
+      outputRows * (o?.ffn_width ?? 0) * (swiglu ? 2 : 1), outputFrames * a.tile_keys * width));
+    const q = alloc(Math.max(rows * Math.max(sd, tq), outputRows * (swiglu ? o.ffn_width : 0), outputFrames * width));
+    const spatialK = alloc(Math.max(rows * sd, outputFrames * a.global_actions * classes));
+    const attn = norm;
+    const proj = fused ? null : alloc(rows * width);
+    const temporalK = Array.from({ length: a.layers }, () => alloc(rows * tkv));
+    const temporalV = Array.from({ length: a.layers }, () => alloc(rows * tkv));
+
+    const embed = (role: string, dst: GpuBufferLike, dim: number, count: number) => {
+      dispatch("embed_and_rotate",
+        [count, a.keys, a.slots, dim, a.cell_vocab, floatBits(logAlpha), rope, frames - count],
+        [this.inputBuffer, weight(role + ".embed.cell"), weight(role + ".embed.key"), dst],
+        groups(dim / 2), count * a.keys);
+    };
+    const gemm = (src: GpuBufferLike, name: string, dst: GpuBufferLike, m: number, n: number, k: number, flags = 0) => {
+      const w = weight(name + ".weight");
+      const bias = flags & GEMM_BIAS ? weights.get(name + ".bias") : undefined;
+      const bindings = bf16 ? [src, w, bias ?? zero, dst] : [src, null, bias ?? zero, dst, w];
+      const tall = m >= 64 && m * n >= 65536 && pipelines.has("gemm_tall");
+      const kernel = tall ? "gemm_tall" : bf16 ? "gemm_bf16" : "gemm_f32";
+      dispatch(kernel, [m, n, k, bias ? flags : flags & ~GEMM_BIAS], bindings,
+        Math.ceil(n / 16), Math.ceil(m / (tall ? 32 : 16)));
+    };
+    const operations = (count: number) => {
+      const rows = count * a.keys;
+      const normalize = (src: GpuBufferLike, dim: number, gain?: GpuBufferLike) => {
+        dispatch("rmsnorm", [rows, dim, gain ? 1 : 0, rms], [src, gain ?? zero, norm], rows);
+      };
+      const residual = (src: GpuBufferLike, name: string, dst: GpuBufferLike, dim: number, k: number, flags = 0) => {
+        if (proj) {
+          gemm(src, name, proj, rows, dim, k, flags);
+          dispatch("residual_add", [rows * dim, 0, 0, 0], [dst, proj], groups(rows * dim));
+        } else {
+          gemm(src, name, dst, rows, dim, k, flags | GEMM_RESIDUAL);
+        }
+      };
+      const relu2 = (src: GpuBufferLike, name: string, dim: number, inner: number) => {
+        normalize(src, dim);
+        const ffn = qkv;
+        gemm(norm, name + ".up", ffn, rows, inner, dim, fused ? GEMM_RELU2 : 0);
+        if (!fused) dispatch("relu2_inplace", [rows * inner, 0, 0, 0], [ffn], groups(rows * inner));
+        residual(ffn, name + ".down", src, dim, inner);
+      };
+
+      const spatialParams = (firstKV = 0) => [count, a.keys, a.spatial_heads, a.spatial_head_dim, rms, firstKV, 0, 0];
+      const spatialAttend = (firstKV = 0) => {
+        const keys = fused ? Math.ceil(a.keys / 4) : a.keys;
+        dispatch("spatial_mha_attend", spatialParams(firstKV), [qkv, null, null, q, spatialK, attn],
+          queries(count * keys * a.spatial_heads));
+      };
+      const spatial = (name: string) => {
+        normalize(actor, a.width);
+        gemm(norm, name + ".qkv", qkv, rows, 3 * sd, a.width);
+        dispatch("spatial_qk_norm", spatialParams(), [qkv, weight(name + ".q_norm"), weight(name + ".k_norm"), q, spatialK],
+          queries(rows * a.spatial_heads));
+        spatialAttend();
+        residual(attn, name + ".output", actor, a.width, sd);
+      };
+      const temporalAttend = (layer: number, firstQ = 0) => {
+        dispatch("temporal_gqa_attend",
+          [count, a.keys, a.temporal_heads, a.temporal_kv_heads, a.temporal_head_dim, a.window, ringCap,
+            "position", "validLength", layer, frames - count, firstQ],
+          [q, temporalK[layer], temporalV[layer], ring.kvBuffer, attn], queries(rows * temporalGroups));
+      };
+      return { normalize, residual, relu2, spatialAttend, spatial, temporalAttend };
+    };
+
+    const all = operations(frames);
+    const result = first ? operations(outputFrames) : all;
+    embed("actor", actor, a.width, frames);
+    if (o && decoder) embed("outcome", decoder, o.width, outputFrames);
+    for (let i = 0; i < a.layers; ++i) {
+      const p = `actor.blocks.${i}.`;
+      all.spatial(p + "pre_spatial");
+      all.relu2(actor, p + "pre_ffn", a.width, a.ffn_width);
+      all.normalize(actor, a.width);
+      gemm(norm, p + "temporal.qkv", qkv, rows, tq + 2 * tkv, a.width);
+      dispatch("temporal_qk_norm_rope_write",
+        [frames, a.keys, a.temporal_heads, a.temporal_kv_heads, a.temporal_head_dim, ringCap,
+          "position", i, 0, rms, rope, 0],
+        [qkv, weight(p + "temporal.q_norm"), weight(p + "temporal.k_norm"), q, temporalK[i], temporalV[i], ring.kvBuffer],
+        fused ? queries(rows * (a.temporal_heads + a.temporal_kv_heads)) : groups(rows));
+
+      const last = i + 1 === a.layers;
+      if (last && !outputFrames) break;
+      const tail = last ? result : all;
+      if (last && first) {
+        const full = actor;
+        actor = alloc(outputRows * a.width);
+        dispatch("extract_key_rows", [1, rows, first * a.keys, outputRows, a.width, 0, 0, 0],
+          [full, actor], groups(outputRows * a.width));
+      }
+      tail.temporalAttend(i, last ? first : 0);
+      tail.residual(attn, p + "temporal.output", actor, a.width, tq);
+      tail.relu2(actor, p + "mid_ffn", a.width, a.ffn_width);
+      tail.spatial(p + "post_spatial");
+
+      if (o && decoder) {
+        const { normalize, temporalAttend, residual, spatialAttend, relu2 } = result;
+        const d = `outcome.blocks.${i}.`;
+        normalize(decoder, o.width);
+        gemm(norm, d + "temporal.query", q, outputRows, tq, o.width);
+        dispatch("outcome_q_prep",
+          [outputFrames, a.keys, a.temporal_heads, a.temporal_head_dim, "position", o.qk_norm ? 1 : 0, 1, rms, rope, first, 0, 0],
+          [q, o.qk_norm ? weight(d + "temporal.q_norm") : zero], queries(outputRows * a.temporal_heads));
+        temporalAttend(i);
+        residual(attn, d + "temporal.output", decoder, o.width, tq);
+        normalize(decoder, o.width);
+        gemm(norm, d + "spatial.query", q, outputRows, sd, o.width);
+        if (o.qk_norm) {
+          dispatch("outcome_q_prep",
+            [outputFrames, a.keys, a.spatial_heads, a.spatial_head_dim, 0, 1, 0, rms, rope, 0, 0, 0],
+            [q, weight(d + "spatial.q_norm")], queries(outputRows * a.spatial_heads));
+        }
+        spatialAttend(last ? 0 : first);
+        residual(attn, d + "spatial.output", decoder, o.width, sd);
+        if (swiglu) {
+          const gate = qkv;
+          const ffn = q;
+          normalize(decoder, o.width);
+          gemm(norm, d + "ffn.gate_value", gate, outputRows, 2 * o.ffn_width, o.width, GEMM_BIAS);
+          dispatch("swiglu_act", [outputRows * o.ffn_width, o.ffn_width, 0, 0], [ffn, gate], groups(outputRows * o.ffn_width));
+          residual(ffn, d + "ffn.output", decoder, o.width, o.ffn_width, GEMM_BIAS);
+        } else {
+          relu2(decoder, d + "ffn", o.width, o.ffn_width);
+        }
+      }
+      tail.relu2(actor, p + "post_ffn", a.width, a.ffn_width);
+    }
+
+    if (outputFrames) {
+      const tileRows = qkv;
+      const state = q;
+      const tile = norm;
+      const global = spatialK;
+      const readout = (role: string, src: GpuBufferLike, dim: number, n: number) => {
+        result.normalize(src, dim, weight(role + ".output_norm"));
+        dispatch("extract_key_rows", [outputFrames, a.keys, 0, a.tile_keys, dim, 0, 0, 0],
+          [norm, tileRows], groups(outputFrames * a.tile_keys * dim));
+        dispatch("extract_key_rows", [outputFrames, a.keys, a.keys - 1, 1, dim, 0, 0, 0],
+          [norm, state], groups(outputFrames * dim));
+        gemm(tileRows, role + ".readout.tile", tile, outputFrames * a.tile_keys, a.tile_families * n, dim, GEMM_BIAS);
+        gemm(state, role + ".readout.global", global, outputFrames, a.global_actions * n, dim, GEMM_BIAS);
+      };
+      const output = (elements: number) => {
+        const src = alloc(elements);
+        this.copies.push({ src, bytes: elements * 4 });
+        return src;
+      };
+      readout("actor", actor, a.width, 1);
+      const logits = output(outputFrames * a.actions);
+      const probabilities = output(outputFrames * a.actions);
+      dispatch("readout_mask_softmax", [outputFrames, a.actions, a.tile_keys * a.tile_families, 0],
+        [tile, global, this.maskBuffer, logits, probabilities], outputFrames);
+      if (o && decoder) {
+        readout("outcome", decoder, o.width, classes);
+        const actions = output(outputFrames * a.actions * classes);
+        dispatch("outcome_action_softmax", [outputFrames, a.actions, a.tile_keys * a.tile_families, classes],
+          [tile, global, this.maskBuffer, actions], groups(outputFrames * a.actions));
+        const danger = tile;
+        const physical = manifest.riichi.physical_tiles;
+        const tiles = output(outputFrames * physical * ot);
+        gemm(tileRows, "outcome.tile_danger", danger, outputFrames * a.tile_keys, 2 * ot, o.width, GEMM_BIAS);
+        dispatch("outcome_tile_danger_softmax",
+          [outputFrames, a.tile_keys, manifest.riichi.red_tile_rows.length, o.opponents, o.tile_danger_classes, 0, 0, 0],
+          [danger, red, tiles], groups(outputFrames * physical * o.opponents));
+        gemm(state, "outcome.value", output(outputFrames * o.value_bins), outputFrames, o.value_bins, o.width, GEMM_BIAS);
+        gemm(state, "outcome.temperature", output(outputFrames), outputFrames, 1, o.width, GEMM_BIAS);
+      }
+    }
+
+    this.commitStart = records.length;
+    for (let i = 0; i < a.layers; ++i) {
+      dispatch("temporal_ring_commit",
+        [frames, a.keys, a.temporal_kv_heads, a.temporal_head_dim, ringCap, "position", i, 0],
+        [temporalK[i], temporalV[i], ring.kvBuffer], groups(Math.min(frames, ringCap) * a.keys * tkv));
+    }
+    this.params = new Uint32Array(uniforms);
+    this.uniformBuffer = this.buffer(this.params.byteLength, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
+    this.readback = outputFrames
+      ? this.buffer(this.copies.reduce((n, c) => n + c.bytes, 0), GPU_USAGE_MAP_READ | GPU_USAGE_COPY_DST)
+      : null;
+    this.byteSize = owned.reduce((total, buffer) => total + buffer.size, 0)
+      + this.inputs.byteLength + this.masks.byteLength + this.params.byteLength;
+    for (const { kernel, bindings, offset, size, x, y } of records) {
+      const pipeline = pipelines.get(kernel)!;
+      const entries = bindings.flatMap((buffer, i) => buffer ? [{ binding: i + 1, resource: { buffer } }] : []);
+      const group = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: this.uniformBuffer, offset, size } }, ...entries],
+      });
+      this.steps.push({ pipeline, group, x, y });
+    }
+  }
+
+  private buffer(bytes: number, usage: number): GpuBufferLike {
+    const buffer = this.device.createBuffer({ size: Math.ceil(bytes / 4) * 4, usage });
+    this.owned.push(buffer);
+    return buffer;
+  }
+
+  private submit(cells: Int16Array, masks: Uint8Array, writeRing: boolean, readback: GpuBufferLike | null): void {
+    this.inputs.set(cells.length > this.inputs.length ? cells.subarray(0, this.inputs.length) : cells);
+    for (const offset of this.positions) this.params[offset] = this.ring.position;
+    for (const offset of this.lengths) this.params[offset] = this.ring.validLength;
+    const queue = this.device.queue;
+    queue.writeBuffer(this.inputBuffer, 0, this.inputs);
+    if (this.maskBuffer) {
+      this.masks.set(masks.length === this.masks.length ? masks :
+        masks.subarray(this.maskStart, this.maskStart + this.masks.length));
+      queue.writeBuffer(this.maskBuffer, 0, this.masks);
+    }
+    queue.writeBuffer(this.uniformBuffer, 0, this.params);
+    const enc = this.device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    const count = writeRing ? this.steps.length : this.commitStart;
+    for (let i = 0; i < count; ++i) {
+      const { pipeline, group, x, y } = this.steps[i];
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(x, y, 1);
+    }
+    pass.end();
+    let offset = 0;
+    if (readback) {
+      for (const copy of this.copies) {
+        enc.copyBufferToBuffer(copy.src, 0, readback, offset, copy.bytes);
+        offset += copy.bytes;
+      }
+    }
+    queue.submit([enc.finish()]);
+    if (writeRing) {
+      this.ring.position += this.frames;
+      this.ring.validLength = Math.min(this.ring.validLength + this.frames, this.ringCapacity);
+    }
+  }
+
+  allocateResults(frames: number): Float32Array[] {
+    return this.copies.map(({ bytes }) => new Float32Array((bytes / 4 / this.outputFrames) * frames));
+  }
+
+  async run(
+    cells: Int16Array, masks: Uint8Array, writeRing: boolean,
+    target?: Float32Array[], first = 0, extraReadback = false,
+  ): Promise<Float32Array[]> {
+    const readback = extraReadback && this.readback
+      ? this.device.createBuffer({ size: this.readback.size, usage: GPU_USAGE_MAP_READ | GPU_USAGE_COPY_DST })
+      : this.readback;
+    try {
+      this.submit(cells, masks, writeRing, readback);
+      if (!readback) {
+        await this.device.queue.onSubmittedWorkDone?.();
+        return [new Float32Array(), new Float32Array()];
+      }
+      await readback.mapAsync(GPU_MAP_READ);
+      try {
+        const data = new Float32Array(readback.getMappedRange());
+        const arrays = target ?? this.allocateResults(this.outputFrames);
+        let start = 0;
+        for (let i = 0; i < this.copies.length; ++i) {
+          const count = this.copies[i].bytes / 4;
+          arrays[i].set(data.subarray(start, start + count), first * (count / this.outputFrames));
+          start += count;
+        }
+        return arrays;
+      } finally {
+        readback.unmap();
+      }
+    } finally {
+      if (readback !== this.readback) readback?.destroy();
+    }
+  }
+
+  destroy(): void {
+    for (const buffer of this.owned) buffer.destroy();
+  }
+}
+
 export class WebGpuMikiriBackend implements MikiriComputeBackend {
   public readonly kind = "webgpu" as const;
   public readonly manifest: MikiriManifest;
@@ -188,23 +638,66 @@ export class WebGpuMikiriBackend implements MikiriComputeBackend {
   private readonly zeroBiasBuffer: GpuBufferLike;
   private readonly redRowsBuffer: GpuBufferLike;
   private readonly kvRingBytes: number;
-  private readonly isBf16: boolean;
+  private readonly maxFrames: number;
+  private readonly fused: boolean;
+  private readonly idle: ForwardPlan[] = [];
+  private destroyed = false;
+
+  private readonly releaseRing = (ring: WebGpuRing) => {
+    for (let i = this.idle.length - 1; i >= 0; --i) {
+      if (this.idle[i].ring === ring) this.idle.splice(i, 1)[0].destroy();
+    }
+  };
 
   private constructor(device: GpuDeviceLike, pkg: ParsedMikiriPackage, wgslSource: string) {
     this.device = device;
     this.manifest = pkg.manifest;
-    this.isBf16 = pkg.manifest.matrix_dtype === "bf16";
+    const declarations = wgslSource.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, " ");
+    this.fused = /\bconst\s+GEMM_RESIDUAL\b/.test(declarations);
 
     const a = pkg.manifest.actor;
     const ringCap = Math.max(1, a.window - 1);
     this.kvRingBytes = a.layers * 2 * a.keys * a.temporal_kv_heads * ringCap * a.temporal_head_dim * 4;
 
-    const module = device.createShaderModule({ code: wgslSource });
+    const o = pkg.manifest.outcome;
+    const row = Math.max(a.width, a.ffn_width, a.slots, 3 * a.spatial_heads * a.spatial_head_dim,
+      (a.temporal_heads + 2 * a.temporal_kv_heads) * a.temporal_head_dim,
+      o?.width ?? 0, (o?.ffn_width ?? 0) * (o?.ffn_kind === "swiglu" ? 2 : 1));
+    const perFrame = Math.max(a.keys * row, a.actions * (o?.ending_classes ?? 1));
+    this.maxFrames = Math.max(1, Math.min(128, Math.floor(65535 * 64 / perFrame)));
+
+    const moduleFor = shaderModules(device, wgslSource);
+    const overrides = new Set(Array.from(declarations.matchAll(/\boverride\s+(\w+)/g), match => match[1]));
+    const packed = overrides.has("GEMM_ALIGNED") &&
+      Array.from(pkg.tensors.values()).every(t => t.shape.length !== 2 || t.shape[1] % 4 === 0);
+    const alignment: Record<string, number> = packed ? { GEMM_ALIGNED: 1 } : {};
+    const gemmKernel = pkg.manifest.matrix_dtype === "bf16" ? "gemm_bf16" : "gemm_f32";
     for (const ep of REQUIRED_WGSL_ENTRY_POINTS) {
+      if ((ep === "gemm_bf16" || ep === "gemm_f32") && ep !== gemmKernel) continue;
+      if (this.fused && (ep === "relu2_inplace" || ep === "residual_add")) continue;
+      if (!o && ep.startsWith("outcome_")) continue;
+      if (ep === "swiglu_act" && o?.ffn_kind !== "swiglu") continue;
+      const constants: Record<string, number> = ep === gemmKernel ? alignment : {};
+      if (ep === "spatial_mha_attend" || ep === "spatial_qk_norm") {
+        if (overrides.has("ATTN_KEYS")) constants.ATTN_KEYS = a.keys;
+        if (overrides.has("SPATIAL_DIM")) constants.SPATIAL_DIM = a.spatial_head_dim;
+      }
+      if (ep === "temporal_gqa_attend" || ep === "temporal_qk_norm_rope_write") {
+        if (overrides.has("ATTN_KEYS")) constants.ATTN_KEYS = a.keys;
+        if (overrides.has("TEMPORAL_DIM")) constants.TEMPORAL_DIM = a.temporal_head_dim;
+      }
       this.pipelines.set(
         ep,
-        device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: ep } }),
+        device.createComputePipeline({
+          layout: "auto", compute: { module: moduleFor(ep), entryPoint: ep, constants },
+        }),
       );
+    }
+    if (overrides.has("GEMM_ROWS")) {
+      this.pipelines.set("gemm_tall", device.createComputePipeline({
+        layout: "auto",
+        compute: { module: moduleFor(gemmKernel), entryPoint: gemmKernel, constants: { ...alignment, GEMM_ROWS: 32 } },
+      }));
     }
 
     for (const [name, rec] of pkg.tensors.entries()) {
@@ -218,17 +711,15 @@ export class WebGpuMikiriBackend implements MikiriComputeBackend {
   }
 
   public static async isSupported(): Promise<boolean> {
-    const nav = globalThis.navigator as { gpu?: { requestAdapter(): Promise<GpuAdapterLike | null> } } | undefined;
-    if (!nav?.gpu) return false;
     try {
-      const adapter = await nav.gpu.requestAdapter();
-      return adapter !== null;
+      await WebGpuMikiriBackend.requestAdapter();
+      return true;
     } catch {
       return false;
     }
   }
 
-  public static async create(pkg: ParsedMikiriPackage, wgslSource: string): Promise<WebGpuMikiriBackend> {
+  public static async requestAdapter(): Promise<GpuAdapterLike> {
     const nav = globalThis.navigator as { gpu?: { requestAdapter(): Promise<GpuAdapterLike | null> } } | undefined;
     if (!nav?.gpu) {
       throw new Error("mikiri: WebGPU is not available in this environment");
@@ -237,18 +728,29 @@ export class WebGpuMikiriBackend implements MikiriComputeBackend {
     if (!adapter) {
       throw new Error("mikiri: failed to acquire WebGPU adapter");
     }
-    const device = await adapter.requestDevice();
-    return new WebGpuMikiriBackend(device, pkg, wgslSource);
+    return adapter;
+  }
+
+  public static async create(
+    pkg: ParsedMikiriPackage,
+    wgslSource: string,
+    adapter?: GpuAdapterLike,
+  ): Promise<WebGpuMikiriBackend> {
+    const selected = adapter ?? await WebGpuMikiriBackend.requestAdapter();
+    const device = await selected.requestDevice();
+    try {
+      return await checked(device, () => new WebGpuMikiriBackend(device, pkg, wgslSource));
+    } catch (error) {
+      device.destroy();
+      throw error;
+    }
   }
 
   private uploadTensor(rec: TensorRecord): GpuBufferLike {
-    if (rec.dtype === "BF16") {
-      const packed = packBf16AsU32(rec.bytes);
-      return this.createAndWrite(packed, GPU_USAGE_STORAGE);
-    }
-    const aligned = new Uint8Array(Math.max(4, Math.ceil(rec.byteLength / 4) * 4));
-    aligned.set(rec.bytes);
-    return this.createAndWrite(aligned, GPU_USAGE_STORAGE);
+    if (rec.byteLength % 4 === 0) return this.createAndWrite(rec.bytes, GPU_USAGE_STORAGE);
+    const padded = new Uint8Array(Math.ceil(rec.byteLength / 4) * 4);
+    padded.set(rec.bytes);
+    return this.createAndWrite(padded, GPU_USAGE_STORAGE);
   }
 
   private createAndWrite(data: ArrayBufferView, usage: number): GpuBufferLike {
@@ -258,145 +760,63 @@ export class WebGpuMikiriBackend implements MikiriComputeBackend {
     return buf;
   }
 
-  private allocStorage(byteLength: number): GpuBufferLike {
-    const size = Math.max(16, Math.ceil(byteLength / 16) * 16);
-    return this.device.createBuffer({ size, usage: GPU_USAGE_STORAGE | GPU_USAGE_COPY_SRC | GPU_USAGE_COPY_DST });
-  }
-
-  private makeUniformU32(values: number[]): GpuBufferLike {
-    return this.createAndWrite(new Uint32Array(values), GPU_USAGE_UNIFORM);
-  }
-
-  private makeUniformMixed(fn: (dv: DataView) => void, bytes: number): GpuBufferLike {
-    const buf = new ArrayBuffer(Math.max(16, Math.ceil(bytes / 16) * 16));
-    fn(new DataView(buf));
-    return this.createAndWrite(new Uint8Array(buf), GPU_USAGE_UNIFORM);
-  }
-
   public createRing(): WebGpuRing {
-    return new WebGpuRing(this.device, this.kvRingBytes);
+    const ring = new WebGpuRing(this.device, this.kvRingBytes);
+    ring[releasePlans] = this.releaseRing;
+    return ring;
   }
 
-  private dispatchGemm(
-    enc: GpuCommandEncoderLike,
-    ephemeral: GpuBufferLike[],
-    aBuf: GpuBufferLike,
-    wName: string,
-    biasName: string | null,
-    cBuf: GpuBufferLike,
-    m: number,
-    n: number,
-    k: number,
-  ): void {
-    const pipeline = this.pipelines.get(this.isBf16 ? "gemm_bf16" : "gemm_f32")!;
-    const uBuf = this.makeUniformU32([m, n, k, biasName ? 1 : 0]);
-    ephemeral.push(uBuf);
-    const wBuf = this.weightBuffers.get(wName)!;
-    const bBuf = biasName ? this.weightBuffers.get(biasName)! : this.zeroBiasBuffer;
-    const bg = this.device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 1, resource: { buffer: aBuf } },
-        { binding: this.isBf16 ? 2 : 5, resource: { buffer: wBuf } },
-        { binding: 3, resource: { buffer: bBuf } },
-        { binding: 4, resource: { buffer: cBuf } },
-      ],
-    });
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(n / 16), Math.ceil(m / 16), 1);
-    pass.end();
+  public async createSessionRing(): Promise<WebGpuRing> {
+    let ring: WebGpuRing | undefined;
+    try {
+      return await checked(this.device, () => (ring = this.createRing()));
+    } catch (error) {
+      ring?.destroy();
+      throw error;
+    }
   }
 
-  private dispatchRmsNorm(
-    enc: GpuCommandEncoderLike,
-    ephemeral: GpuBufferLike[],
-    inBuf: GpuBufferLike,
-    weightName: string | null,
-    outBuf: GpuBufferLike,
-    rows: number,
-    dim: number,
-    eps: number,
-  ): void {
-    const pipeline = this.pipelines.get("rmsnorm")!;
-    const uBuf = this.makeUniformMixed((dv) => {
-      dv.setUint32(0, rows, true);
-      dv.setUint32(4, dim, true);
-      dv.setUint32(8, weightName ? 1 : 0, true);
-      dv.setFloat32(12, eps, true);
-    }, 16);
-    ephemeral.push(uBuf);
-    const wBuf = weightName ? this.weightBuffers.get(weightName)! : this.zeroBiasBuffer;
-    const bg = this.device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 1, resource: { buffer: inBuf } },
-        { binding: 2, resource: { buffer: wBuf } },
-        { binding: 3, resource: { buffer: outBuf } },
-      ],
-    });
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(rows, 1, 1);
-    pass.end();
+  private makePlan(ring: WebGpuRing, frames: number, withOutcome: boolean, outputFrames = frames): ForwardPlan {
+    const owned: GpuBufferLike[] = [];
+    try {
+      return new ForwardPlan(this.device, this.pipelines, this.weightBuffers, this.zeroBiasBuffer,
+        this.redRowsBuffer, this.manifest, ring, frames, withOutcome, outputFrames, this.fused, owned);
+    } catch (error) {
+      for (const buffer of owned) buffer.destroy();
+      throw error;
+    }
   }
 
-  private dispatchResidual(
-    enc: GpuCommandEncoderLike,
-    ephemeral: GpuBufferLike[],
-    xBuf: GpuBufferLike,
-    yBuf: GpuBufferLike,
-    count: number,
-  ): void {
-    const pipeline = this.pipelines.get("residual_add")!;
-    const uBuf = this.makeUniformU32([count, 0, 0, 0]);
-    ephemeral.push(uBuf);
-    const bg = this.device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 1, resource: { buffer: xBuf } },
-        { binding: 2, resource: { buffer: yBuf } },
-      ],
-    });
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(count / 64), 1, 1);
-    pass.end();
-  }
-
-  private dispatchSliceRows(
-    enc: GpuCommandEncoderLike,
-    ephemeral: GpuBufferLike[],
-    inBuf: GpuBufferLike,
-    outBuf: GpuBufferLike,
-    frames: number,
-    srcKeys: number,
-    startKey: number,
-    outKeys: number,
-    width: number,
-  ): void {
-    const pipeline = this.pipelines.get("extract_key_rows")!;
-    const uBuf = this.makeUniformU32([frames, srcKeys, startKey, outKeys, width, 0, 0, 0]);
-    ephemeral.push(uBuf);
-    const bg = this.device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 1, resource: { buffer: inBuf } },
-        { binding: 2, resource: { buffer: outBuf } },
-      ],
-    });
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil((frames * outKeys * width) / 64), 1, 1);
-    pass.end();
+  private async runChunks(
+    parent: WebGpuRing, cells: Int16Array, masks: Uint8Array, frames: number,
+    write: boolean, withOutcome: boolean, outputFrames: number,
+  ): Promise<Float32Array[]> {
+    const a = this.manifest.actor;
+    const stride = a.keys * a.slots;
+    const ring = write ? parent : parent.clone();
+    const step = this.maxFrames;
+    const all = outputFrames === frames;
+    const last = frames % step || (outputFrames === 1 ? step : 0);
+    let full: ForwardPlan | undefined;
+    let tail: ForwardPlan | undefined;
+    try {
+      full = this.makePlan(ring, step, all && withOutcome, all ? step : 0);
+      if (last) tail = this.makePlan(ring, last, withOutcome, all ? last : outputFrames);
+      const target = all ? full.allocateResults(frames) : undefined;
+      const jobs: Promise<Float32Array[]>[] = [];
+      for (let i = 0; i < frames; i += step) {
+        const end = Math.min(frames, i + step);
+        const plan = i === frames - last ? tail! : full;
+        jobs.push(plan.run(cells.subarray(i * stride, end * stride),
+          masks.subarray(i * a.actions, end * a.actions), true, target, all ? i : 0, i > 0 && plan === full));
+      }
+      const results = await Promise.all(jobs);
+      return target ?? results[results.length - 1];
+    } finally {
+      full?.destroy();
+      tail?.destroy();
+      if (!write) ring.destroy();
+    }
   }
 
   private async runCore(
@@ -406,693 +826,84 @@ export class WebGpuMikiriBackend implements MikiriComputeBackend {
     frames: number,
     writeRing: boolean,
     withOutcome: boolean,
+    selection: ForwardSelection,
   ): Promise<ForwardOutput> {
     const a = this.manifest.actor;
     if (withOutcome && !this.manifest.outcome) {
       throw new Error("mikiri: model does not include an outcome decoder");
     }
-    if (frames <= 0) {
+    if (!Number.isSafeInteger(frames) || frames <= 0) {
       throw new Error("mikiri: frames must be positive");
     }
-    const rows = frames * a.keys;
-    const tq = a.temporal_heads * a.temporal_head_dim;
-    const tkv = a.temporal_kv_heads * a.temporal_head_dim;
-    const sd = a.spatial_heads * a.spatial_head_dim;
-    const ringCap = Math.max(1, a.window - 1);
-    const ephemeral: GpuBufferLike[] = [];
-
-    // Convert Int16 cells and Uint8 masks to 32-bit storage arrays for WGSL.
-    const cellsI32 = new Int32Array(cells.length);
-    for (let i = 0; i < cells.length; i++) cellsI32[i] = cells[i];
-    const maskU32 = new Uint32Array(legalMasks.length);
-    for (let i = 0; i < legalMasks.length; i++) maskU32[i] = legalMasks[i] ? 1 : 0;
-
-    const cellsBuf = this.createAndWrite(cellsI32, GPU_USAGE_STORAGE);
-    const maskBuf = this.createAndWrite(maskU32, GPU_USAGE_STORAGE);
-    const xBuf = this.allocStorage(rows * a.width * 4);
-    const normBuf = this.allocStorage(rows * a.width * 4);
-    const tQkvBuf = this.allocStorage(rows * (tq + 2 * tkv) * 4);
-    const tQBuf = this.allocStorage(rows * tq * 4);
-    const tAttnBuf = this.allocStorage(rows * tq * 4);
-    const projBuf = this.allocStorage(rows * a.width * 4);
-    const sQBuf = this.allocStorage(rows * sd * 4);
-    const sAttnBuf = this.allocStorage(rows * sd * 4);
-    const ffnBuf = this.allocStorage(rows * a.ffn_width * 4);
-    const tileRowsBuf = this.allocStorage(frames * a.tile_keys * a.width * 4);
-    const regRowsBuf = this.allocStorage(frames * a.width * 4);
-    const tileLogitsBuf = this.allocStorage(frames * a.tile_keys * a.tile_families * 4);
-    const globalLogitsBuf = this.allocStorage(frames * a.global_actions * 4);
-    const logitsBuf = this.allocStorage(frames * a.actions * 4);
-    const probsBuf = this.allocStorage(frames * a.actions * 4);
-
-    // Per-layer temporal & spatial KV taps (kept intact for atomic post-pass commit & optional outcome cross-attention).
-    const tapTK: GpuBufferLike[] = [];
-    const tapTV: GpuBufferLike[] = [];
-    const tapSK: GpuBufferLike[] = [];
-    const tapSQkv: GpuBufferLike[] = [];
-    for (let i = 0; i < a.layers; i++) {
-      const kBuf = this.allocStorage(rows * tkv * 4);
-      const vBuf = this.allocStorage(rows * tkv * 4);
-      tapTK.push(kBuf);
-      tapTV.push(vBuf);
-      ephemeral.push(kBuf, vBuf);
-      if (withOutcome || i === 0) {
-        const skBuf = this.allocStorage(rows * sd * 4);
-        const sqkvBuf = this.allocStorage(rows * 3 * sd * 4);
-        tapSK.push(skBuf);
-        tapSQkv.push(sqkvBuf);
-        ephemeral.push(skBuf, sqkvBuf);
-      }
+    if (cells.length < frames * a.keys * a.slots || legalMasks.length < frames * a.actions) {
+      throw new RangeError("mikiri: undersized cells or legal masks");
     }
+    const outputFrames = !this.fused || selection === "all" ? frames
+      : selection === "last" ? 1 : 0;
+    const status = ring[history];
+    if (!status.valid) throw new Error("mikiri: reset WebGPU ring after failed submission");
+    const { position, validLength } = ring;
+    const prior = status.pending;
+    const work = frames > this.maxFrames
+      ? checked(this.device, () => this.runChunks(ring, cells, legalMasks, frames, writeRing,
+        withOutcome && !!outputFrames, outputFrames))
+      : this.runPlan(ring, cells, legalMasks, frames, writeRing, withOutcome && !!outputFrames, outputFrames);
+    const output = prior ? Promise.allSettled([prior, work]).then(([ok, data]) => {
+      if (ok.status === "rejected" || !ok.value) {
+        throw new Error("mikiri: previous WebGPU write failed");
+      }
+      if (data.status === "rejected") throw data.reason;
+      return data.value;
+    }) : work;
+    const pending = writeRing ? output.then(() => true, () => false) : undefined;
+    if (pending) status.pending = pending;
+    let results: Float32Array[];
+    try {
+      results = await output;
+    } catch (error) {
+      if (writeRing && status === ring[history] && ring.position !== position) {
+        status.valid = false;
+        if (ring.position === position + frames) {
+          ring.position = position;
+          ring.validLength = validLength;
+        }
+      }
+      throw error;
+    } finally {
+      if (pending && status.pending === pending) status.pending = undefined;
+    }
+    const [logits, probabilities, outcomeActionProbs, outcomeTileDanger, outcomeValueProbs, outcomeTemperature] = results;
+    if (withOutcome && outputFrames) normalizeState(this.manifest.outcome!, outcomeValueProbs, outcomeTemperature);
+    return { frames: outputFrames, logits, probabilities, outcomeActionProbs, outcomeTileDanger, outcomeValueProbs, outcomeTemperature };
+  }
 
-    ephemeral.push(
-      cellsBuf, maskBuf, xBuf, normBuf, tQkvBuf, tQBuf,
-      tAttnBuf, projBuf, sQBuf, sAttnBuf, ffnBuf,
-      tileRowsBuf, regRowsBuf, tileLogitsBuf, globalLogitsBuf, logitsBuf, probsBuf,
-    );
-
-    const enc = this.device.createCommandEncoder();
-
-    // 1. Embed + alpha rotation.
-    {
-      const p = this.pipelines.get("embed_and_rotate")!;
-      const uBuf = this.makeUniformMixed((dv) => {
-        dv.setUint32(0, frames, true);
-        dv.setUint32(4, a.keys, true);
-        dv.setUint32(8, a.slots, true);
-        dv.setUint32(12, a.width, true);
-        dv.setUint32(16, a.cell_vocab, true);
-        dv.setFloat32(20, logAlpha, true);
-        dv.setFloat32(24, a.rope_base, true);
-        dv.setUint32(28, 0, true);
-      }, 32);
-      ephemeral.push(uBuf);
-      const bg = this.device.createBindGroup({
-        layout: p.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uBuf } },
-          { binding: 1, resource: { buffer: cellsBuf } },
-          { binding: 2, resource: { buffer: this.weightBuffers.get("actor.embed.cell")! } },
-          { binding: 3, resource: { buffer: this.weightBuffers.get("actor.embed.key")! } },
-          { binding: 4, resource: { buffer: xBuf } },
-        ],
+  private async runPlan(
+    ring: WebGpuRing, cells: Int16Array, masks: Uint8Array, frames: number,
+    write: boolean, withOutcome: boolean, outputFrames: number,
+  ): Promise<Float32Array[]> {
+    const matches = (p: ForwardPlan) => p.ring === ring && p.frames === frames
+      && p.withOutcome === withOutcome && p.outputFrames === outputFrames;
+    const index = this.idle.findIndex(matches);
+    let plan = index < 0 ? undefined : this.idle.splice(index, 1)[0];
+    let success = false;
+    try {
+      const results = await checked(this.device, () => {
+        plan ??= this.makePlan(ring, frames, withOutcome, outputFrames);
+        return plan.run(cells, masks, write);
       });
-      const pass = enc.beginComputePass();
-      pass.setPipeline(p);
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(Math.ceil(a.width / 2 / 64), rows, 1);
-      pass.end();
-    }
-
-    // 2. Transformer blocks (symmetric 6-sublayer).
-    const dispatchSpatialSublayer = (
-      subPrefix: string,
-      sQkvTarget: GpuBufferLike,
-      sKTarget: GpuBufferLike,
-    ): void => {
-      this.dispatchRmsNorm(enc, ephemeral, xBuf, null, normBuf, rows, a.width, a.rms_eps);
-      this.dispatchGemm(enc, ephemeral, normBuf, `${subPrefix}.qkv.weight`, null, sQkvTarget, rows, 3 * sd, a.width);
-      const uBuf = this.makeUniformMixed((dv) => {
-        dv.setUint32(0, frames, true);
-        dv.setUint32(4, a.keys, true);
-        dv.setUint32(8, a.spatial_heads, true);
-        dv.setUint32(12, a.spatial_head_dim, true);
-        dv.setFloat32(16, a.rms_eps, true);
-        dv.setUint32(20, 0, true);
-        dv.setUint32(24, 0, true);
-        dv.setUint32(28, 0, true);
-      }, 32);
-      ephemeral.push(uBuf);
-      const normEntries = [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 1, resource: { buffer: sQkvTarget } },
-        { binding: 2, resource: { buffer: this.weightBuffers.get(`${subPrefix}.q_norm`)! } },
-        { binding: 3, resource: { buffer: this.weightBuffers.get(`${subPrefix}.k_norm`)! } },
-        { binding: 4, resource: { buffer: sQBuf } },
-        { binding: 5, resource: { buffer: sKTarget } },
-      ];
-      const attendEntries = [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 1, resource: { buffer: sQkvTarget } },
-        { binding: 4, resource: { buffer: sQBuf } },
-        { binding: 5, resource: { buffer: sKTarget } },
-        { binding: 6, resource: { buffer: sAttnBuf } },
-      ];
-      const nPipe = this.pipelines.get("spatial_qk_norm")!;
-      const aPipe = this.pipelines.get("spatial_mha_attend")!;
-      const pass = enc.beginComputePass();
-      pass.setPipeline(nPipe);
-      pass.setBindGroup(0, this.device.createBindGroup({ layout: nPipe.getBindGroupLayout(0), entries: normEntries }));
-      pass.dispatchWorkgroups(Math.ceil((rows * a.spatial_heads) / 64), 1, 1);
-      pass.setPipeline(aPipe);
-      pass.setBindGroup(0, this.device.createBindGroup({ layout: aPipe.getBindGroupLayout(0), entries: attendEntries }));
-      pass.dispatchWorkgroups(Math.ceil((rows * a.spatial_heads) / 64), 1, 1);
-      pass.end();
-      this.dispatchGemm(enc, ephemeral, sAttnBuf, `${subPrefix}.output.weight`, null, projBuf, rows, a.width, sd);
-      this.dispatchResidual(enc, ephemeral, xBuf, projBuf, rows * a.width);
-    };
-
-    const dispatchRelu2Ffn = (subPrefix: string): void => {
-      this.dispatchRmsNorm(enc, ephemeral, xBuf, null, normBuf, rows, a.width, a.rms_eps);
-      this.dispatchGemm(enc, ephemeral, normBuf, `${subPrefix}.up.weight`, null, ffnBuf, rows, a.ffn_width, a.width);
-      const r2 = this.pipelines.get("relu2_inplace")!;
-      const uBuf = this.makeUniformU32([rows * a.ffn_width, 0, 0, 0]);
-      ephemeral.push(uBuf);
-      const bg = this.device.createBindGroup({
-        layout: r2.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uBuf } },
-          { binding: 1, resource: { buffer: ffnBuf } },
-        ],
-      });
-      const pass = enc.beginComputePass();
-      pass.setPipeline(r2);
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(Math.ceil((rows * a.ffn_width) / 64), 1, 1);
-      pass.end();
-      this.dispatchGemm(enc, ephemeral, ffnBuf, `${subPrefix}.down.weight`, null, projBuf, rows, a.width, a.ffn_width);
-      this.dispatchResidual(enc, ephemeral, xBuf, projBuf, rows * a.width);
-    };
-
-    for (let i = 0; i < a.layers; i++) {
-      const pfx = `actor.blocks.${i}.`;
-      const tKNewBuf = tapTK[i];
-      const tVNewBuf = tapTV[i];
-      const sKBuf = withOutcome ? tapSK[i] : tapSK[0];
-      const sQkvBuf = withOutcome ? tapSQkv[i] : tapSQkv[0];
-
-      // 1. Pre-temporal Spatial MHA + Pre-FFN
-      dispatchSpatialSublayer(`${pfx}pre_spatial`, sQkvBuf, sKBuf);
-      dispatchRelu2Ffn(`${pfx}pre_ffn`);
-
-      // 2. Temporal GQA (write_ring = 0 here; ring commit runs atomically after all attention passes)
-      this.dispatchRmsNorm(enc, ephemeral, xBuf, null, normBuf, rows, a.width, a.rms_eps);
-      this.dispatchGemm(enc, ephemeral, normBuf, `${pfx}temporal.qkv.weight`, null, tQkvBuf, rows, tq + 2 * tkv, a.width);
-      {
-        const prep = this.pipelines.get("temporal_qk_norm_rope_write")!;
-        const uBuf = this.makeUniformMixed((dv) => {
-          dv.setUint32(0, frames, true);
-          dv.setUint32(4, a.keys, true);
-          dv.setUint32(8, a.temporal_heads, true);
-          dv.setUint32(12, a.temporal_kv_heads, true);
-          dv.setUint32(16, a.temporal_head_dim, true);
-          dv.setUint32(20, ringCap, true);
-          dv.setUint32(24, ring.position, true);
-          dv.setUint32(28, i, true);
-          dv.setUint32(32, 0, true);
-          dv.setFloat32(36, a.rms_eps, true);
-          dv.setFloat32(40, a.rope_base, true);
-          dv.setUint32(44, 0, true);
-        }, 48);
-        ephemeral.push(uBuf);
-        const bg = this.device.createBindGroup({
-          layout: prep.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uBuf } },
-            { binding: 1, resource: { buffer: tQkvBuf } },
-            { binding: 2, resource: { buffer: this.weightBuffers.get(`${pfx}temporal.q_norm`)! } },
-            { binding: 3, resource: { buffer: this.weightBuffers.get(`${pfx}temporal.k_norm`)! } },
-            { binding: 4, resource: { buffer: tQBuf } },
-            { binding: 5, resource: { buffer: tKNewBuf } },
-            { binding: 6, resource: { buffer: tVNewBuf } },
-            { binding: 7, resource: { buffer: ring.kvBuffer } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(prep);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(rows / 64), 1, 1);
-        pass.end();
-      }
-      {
-        const attn = this.pipelines.get("temporal_gqa_attend")!;
-        const uBuf = this.makeUniformU32([
-          frames, a.keys, a.temporal_heads, a.temporal_kv_heads, a.temporal_head_dim,
-          a.window, ringCap, ring.position, ring.validLength, i, 0, 0,
-        ]);
-        ephemeral.push(uBuf);
-        const bg = this.device.createBindGroup({
-          layout: attn.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uBuf } },
-            { binding: 1, resource: { buffer: tQBuf } },
-            { binding: 2, resource: { buffer: tKNewBuf } },
-            { binding: 3, resource: { buffer: tVNewBuf } },
-            { binding: 4, resource: { buffer: ring.kvBuffer } },
-            { binding: 5, resource: { buffer: tAttnBuf } },
-          ],
-        });
-        const pass = enc.beginComputePass();
-        pass.setPipeline(attn);
-        pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil((rows * a.temporal_heads) / 64), 1, 1);
-        pass.end();
-      }
-      this.dispatchGemm(enc, ephemeral, tAttnBuf, `${pfx}temporal.output.weight`, null, projBuf, rows, a.width, tq);
-      this.dispatchResidual(enc, ephemeral, xBuf, projBuf, rows * a.width);
-
-      // 3. Mid-FFN + Post-temporal Spatial MHA (overwrites sQkvBuf/sKBuf for Outcome Decoder tap) + Post-FFN
-      dispatchRelu2Ffn(`${pfx}mid_ffn`);
-      dispatchSpatialSublayer(`${pfx}post_spatial`, sQkvBuf, sKBuf);
-      dispatchRelu2Ffn(`${pfx}post_ffn`);
-    }
-
-    // 3. Final output norm + folded tile/global readout + masked FP32 softmax.
-    this.dispatchRmsNorm(enc, ephemeral, xBuf, "actor.output_norm", normBuf, rows, a.width, a.rms_eps);
-    this.dispatchSliceRows(enc, ephemeral, normBuf, tileRowsBuf, frames, a.keys, 0, a.tile_keys, a.width);
-    this.dispatchSliceRows(enc, ephemeral, normBuf, regRowsBuf, frames, a.keys, a.keys - 1, 1, a.width);
-    this.dispatchGemm(
-      enc, ephemeral, tileRowsBuf, "actor.readout.tile.weight", "actor.readout.tile.bias",
-      tileLogitsBuf, frames * a.tile_keys, a.tile_families, a.width,
-    );
-    this.dispatchGemm(
-      enc, ephemeral, regRowsBuf, "actor.readout.global.weight", "actor.readout.global.bias",
-      globalLogitsBuf, frames, a.global_actions, a.width,
-    );
-    {
-      const sm = this.pipelines.get("readout_mask_softmax")!;
-      const uBuf = this.makeUniformU32([frames, a.actions, a.tile_keys * a.tile_families, 0]);
-      ephemeral.push(uBuf);
-      const bg = this.device.createBindGroup({
-        layout: sm.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uBuf } },
-          { binding: 1, resource: { buffer: tileLogitsBuf } },
-          { binding: 2, resource: { buffer: globalLogitsBuf } },
-          { binding: 3, resource: { buffer: maskBuf } },
-          { binding: 4, resource: { buffer: logitsBuf } },
-          { binding: 5, resource: { buffer: probsBuf } },
-        ],
-      });
-      const pass = enc.beginComputePass();
-      pass.setPipeline(sm);
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(frames, 1, 1);
-      pass.end();
-    }
-
-    // 4. Optional Outcome Decoder cross-attending over actor temporal & spatial KV taps.
-    let readOutAct: GpuBufferLike | null = null;
-    let readOutTile: GpuBufferLike | null = null;
-    let readState: GpuBufferLike | null = null;
-    let outActBytes = 0;
-    let outTileBytes = 0;
-    if (withOutcome && this.manifest.outcome) {
-      const o = this.manifest.outcome;
-      const oX = this.allocStorage(rows * o.width * 4);
-      const oNorm = this.allocStorage(rows * o.width * 4);
-      const oProj = this.allocStorage(rows * o.width * 4);
-      const oFfnA = this.allocStorage(rows * Math.max(2 * o.ffn_width, o.ffn_width) * 4);
-      const oFfnB = this.allocStorage(rows * o.ffn_width * 4);
-      const oTileRows = this.allocStorage(frames * a.tile_keys * o.width * 4);
-      const oRegRows = this.allocStorage(frames * o.width * 4);
-      const oTileAct = this.allocStorage(frames * a.tile_keys * a.tile_families * o.ending_classes * 4);
-      const oGlobAct = this.allocStorage(frames * a.global_actions * o.ending_classes * 4);
-      const oActProbs = this.allocStorage(frames * a.actions * o.ending_classes * 4);
-      const ot = o.opponents * o.tile_danger_classes;
-      const oTdRaw = this.allocStorage(frames * a.tile_keys * 2 * ot * 4);
-      const oTdProbs = this.allocStorage(frames * this.manifest.riichi.physical_tiles * ot * 4);
-      ephemeral.push(oX, oNorm, oProj, oFfnA, oFfnB, oTileRows, oRegRows, oTileAct, oGlobAct, oActProbs, oTdRaw, oTdProbs);
-
-      // Outcome embedding + alpha rotation.
-      {
-        const p = this.pipelines.get("embed_and_rotate")!;
-        const uBuf = this.makeUniformMixed((dv) => {
-          dv.setUint32(0, frames, true);
-          dv.setUint32(4, a.keys, true);
-          dv.setUint32(8, a.slots, true);
-          dv.setUint32(12, o.width, true);
-          dv.setUint32(16, a.cell_vocab, true);
-          dv.setFloat32(20, logAlpha, true);
-          dv.setFloat32(24, a.rope_base, true);
-          dv.setUint32(28, 0, true);
-        }, 32);
-        ephemeral.push(uBuf);
-        const pass = enc.beginComputePass();
-        pass.setPipeline(p);
-        pass.setBindGroup(
-          0,
-          this.device.createBindGroup({
-            layout: p.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uBuf } },
-              { binding: 1, resource: { buffer: cellsBuf } },
-              { binding: 2, resource: { buffer: this.weightBuffers.get("outcome.embed.cell")! } },
-              { binding: 3, resource: { buffer: this.weightBuffers.get("outcome.embed.key")! } },
-              { binding: 4, resource: { buffer: oX } },
-            ],
-          }),
-        );
-        pass.dispatchWorkgroups(Math.ceil(o.width / 2 / 64), rows, 1);
-        pass.end();
-      }
-
-      for (let i = 0; i < a.layers; i++) {
-        const pfx = `outcome.blocks.${i}.`;
-        // Temporal cross-attention
-        this.dispatchRmsNorm(enc, ephemeral, oX, null, oNorm, rows, o.width, a.rms_eps);
-        this.dispatchGemm(enc, ephemeral, oNorm, `${pfx}temporal.query.weight`, null, tQBuf, rows, tq, o.width);
-        {
-          const qp = this.pipelines.get("outcome_q_prep")!;
-          const uBuf = this.makeUniformMixed((dv) => {
-            dv.setUint32(0, frames, true);
-            dv.setUint32(4, a.keys, true);
-            dv.setUint32(8, a.temporal_heads, true);
-            dv.setUint32(12, a.temporal_head_dim, true);
-            dv.setUint32(16, ring.position, true);
-            dv.setUint32(20, o.qk_norm ? 1 : 0, true);
-            dv.setUint32(24, 1, true);
-            dv.setFloat32(28, a.rms_eps, true);
-            dv.setFloat32(32, a.rope_base, true);
-            dv.setUint32(36, 0, true);
-            dv.setUint32(40, 0, true);
-            dv.setUint32(44, 0, true);
-          }, 48);
-          ephemeral.push(uBuf);
-          const qnBuf = o.qk_norm ? this.weightBuffers.get(`${pfx}temporal.q_norm`)! : this.zeroBiasBuffer;
-          const pass = enc.beginComputePass();
-          pass.setPipeline(qp);
-          pass.setBindGroup(
-            0,
-            this.device.createBindGroup({
-              layout: qp.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uBuf } },
-                { binding: 1, resource: { buffer: tQBuf } },
-                { binding: 2, resource: { buffer: qnBuf } },
-              ],
-            }),
-          );
-          pass.dispatchWorkgroups(Math.ceil((rows * a.temporal_heads) / 64), 1, 1);
-          pass.end();
+      success = true;
+      return results;
+    } finally {
+      if (success && plan && !this.destroyed && ring[releasePlans] === this.releaseRing && !this.idle.some(matches)) {
+        this.idle.unshift(plan);
+        let bytes = this.idle.reduce((sum, p) => sum + p.byteSize, 0);
+        while (this.idle.length > 4 || (this.idle.length > 1 && bytes > 16 * 1024 * 1024)) {
+          const old = this.idle.pop()!;
+          bytes -= old.byteSize;
+          old.destroy();
         }
-        {
-          const attn = this.pipelines.get("temporal_gqa_attend")!;
-          const uBuf = this.makeUniformU32([
-            frames, a.keys, a.temporal_heads, a.temporal_kv_heads, a.temporal_head_dim,
-            a.window, ringCap, ring.position, ring.validLength, i, 0, 0,
-          ]);
-          ephemeral.push(uBuf);
-          const pass = enc.beginComputePass();
-          pass.setPipeline(attn);
-          pass.setBindGroup(
-            0,
-            this.device.createBindGroup({
-              layout: attn.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uBuf } },
-                { binding: 1, resource: { buffer: tQBuf } },
-                { binding: 2, resource: { buffer: tapTK[i] } },
-                { binding: 3, resource: { buffer: tapTV[i] } },
-                { binding: 4, resource: { buffer: ring.kvBuffer } },
-                { binding: 5, resource: { buffer: tAttnBuf } },
-              ],
-            }),
-          );
-          pass.dispatchWorkgroups(Math.ceil((rows * a.temporal_heads) / 64), 1, 1);
-          pass.end();
-        }
-        this.dispatchGemm(enc, ephemeral, tAttnBuf, `${pfx}temporal.output.weight`, null, oProj, rows, o.width, tq);
-        this.dispatchResidual(enc, ephemeral, oX, oProj, rows * o.width);
-
-        // Spatial cross-attention
-        this.dispatchRmsNorm(enc, ephemeral, oX, null, oNorm, rows, o.width, a.rms_eps);
-        this.dispatchGemm(enc, ephemeral, oNorm, `${pfx}spatial.query.weight`, null, sQBuf, rows, sd, o.width);
-        if (o.qk_norm) {
-          const qp = this.pipelines.get("outcome_q_prep")!;
-          const uBuf = this.makeUniformMixed((dv) => {
-            dv.setUint32(0, frames, true);
-            dv.setUint32(4, a.keys, true);
-            dv.setUint32(8, a.spatial_heads, true);
-            dv.setUint32(12, a.spatial_head_dim, true);
-            dv.setUint32(16, 0, true);
-            dv.setUint32(20, 1, true);
-            dv.setUint32(24, 0, true);
-            dv.setFloat32(28, a.rms_eps, true);
-            dv.setFloat32(32, a.rope_base, true);
-            dv.setUint32(36, 0, true);
-            dv.setUint32(40, 0, true);
-            dv.setUint32(44, 0, true);
-          }, 48);
-          ephemeral.push(uBuf);
-          const pass = enc.beginComputePass();
-          pass.setPipeline(qp);
-          pass.setBindGroup(
-            0,
-            this.device.createBindGroup({
-              layout: qp.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uBuf } },
-                { binding: 1, resource: { buffer: sQBuf } },
-                { binding: 2, resource: { buffer: this.weightBuffers.get(`${pfx}spatial.q_norm`)! } },
-              ],
-            }),
-          );
-          pass.dispatchWorkgroups(Math.ceil((rows * a.spatial_heads) / 64), 1, 1);
-          pass.end();
-        }
-        {
-          const aPipe = this.pipelines.get("spatial_mha_attend")!;
-          const uBuf = this.makeUniformMixed((dv) => {
-            dv.setUint32(0, frames, true);
-            dv.setUint32(4, a.keys, true);
-            dv.setUint32(8, a.spatial_heads, true);
-            dv.setUint32(12, a.spatial_head_dim, true);
-            dv.setFloat32(16, a.rms_eps, true);
-            dv.setUint32(20, 0, true);
-            dv.setUint32(24, 0, true);
-            dv.setUint32(28, 0, true);
-          }, 32);
-          ephemeral.push(uBuf);
-          const pass = enc.beginComputePass();
-          pass.setPipeline(aPipe);
-          pass.setBindGroup(
-            0,
-            this.device.createBindGroup({
-              layout: aPipe.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uBuf } },
-                { binding: 1, resource: { buffer: tapSQkv[i] } },
-                { binding: 4, resource: { buffer: sQBuf } },
-                { binding: 5, resource: { buffer: tapSK[i] } },
-                { binding: 6, resource: { buffer: sAttnBuf } },
-              ],
-            }),
-          );
-          pass.dispatchWorkgroups(Math.ceil((rows * a.spatial_heads) / 64), 1, 1);
-          pass.end();
-        }
-        this.dispatchGemm(enc, ephemeral, sAttnBuf, `${pfx}spatial.output.weight`, null, oProj, rows, o.width, sd);
-        this.dispatchResidual(enc, ephemeral, oX, oProj, rows * o.width);
-
-        // Outcome FFN (swiglu or relu2)
-        this.dispatchRmsNorm(enc, ephemeral, oX, null, oNorm, rows, o.width, a.rms_eps);
-        if (o.ffn_kind === "swiglu") {
-          const gvBias = this.weightBuffers.has(`${pfx}ffn.gate_value.bias`) ? `${pfx}ffn.gate_value.bias` : null;
-          const outBias = this.weightBuffers.has(`${pfx}ffn.output.bias`) ? `${pfx}ffn.output.bias` : null;
-          this.dispatchGemm(enc, ephemeral, oNorm, `${pfx}ffn.gate_value.weight`, gvBias, oFfnA, rows, 2 * o.ffn_width, o.width);
-          const sw = this.pipelines.get("swiglu_act")!;
-          const uBuf = this.makeUniformU32([rows * o.ffn_width, o.ffn_width, 0, 0]);
-          ephemeral.push(uBuf);
-          const pass = enc.beginComputePass();
-          pass.setPipeline(sw);
-          pass.setBindGroup(
-            0,
-            this.device.createBindGroup({
-              layout: sw.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uBuf } },
-                { binding: 1, resource: { buffer: oFfnB } },
-                { binding: 2, resource: { buffer: oFfnA } },
-              ],
-            }),
-          );
-          pass.dispatchWorkgroups(Math.ceil((rows * o.ffn_width) / 64), 1, 1);
-          pass.end();
-          this.dispatchGemm(enc, ephemeral, oFfnB, `${pfx}ffn.output.weight`, outBias, oProj, rows, o.width, o.ffn_width);
-        } else {
-          this.dispatchGemm(enc, ephemeral, oNorm, `${pfx}ffn.up.weight`, null, oFfnB, rows, o.ffn_width, o.width);
-          const r2 = this.pipelines.get("relu2_inplace")!;
-          const uBuf = this.makeUniformU32([rows * o.ffn_width, 0, 0, 0]);
-          ephemeral.push(uBuf);
-          const pass = enc.beginComputePass();
-          pass.setPipeline(r2);
-          pass.setBindGroup(
-            0,
-            this.device.createBindGroup({
-              layout: r2.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uBuf } },
-                { binding: 1, resource: { buffer: oFfnB } },
-              ],
-            }),
-          );
-          pass.dispatchWorkgroups(Math.ceil((rows * o.ffn_width) / 64), 1, 1);
-          pass.end();
-          this.dispatchGemm(enc, ephemeral, oFfnB, `${pfx}ffn.down.weight`, null, oProj, rows, o.width, o.ffn_width);
-        }
-        this.dispatchResidual(enc, ephemeral, oX, oProj, rows * o.width);
-      }
-
-      this.dispatchRmsNorm(enc, ephemeral, oX, "outcome.output_norm", oNorm, rows, o.width, a.rms_eps);
-      this.dispatchSliceRows(enc, ephemeral, oNorm, oTileRows, frames, a.keys, 0, a.tile_keys, o.width);
-      this.dispatchSliceRows(enc, ephemeral, oNorm, oRegRows, frames, a.keys, a.keys - 1, 1, o.width);
-      this.dispatchGemm(
-        enc, ephemeral, oTileRows, "outcome.readout.tile.weight", "outcome.readout.tile.bias",
-        oTileAct, frames * a.tile_keys, a.tile_families * o.ending_classes, o.width,
-      );
-      this.dispatchGemm(
-        enc, ephemeral, oRegRows, "outcome.readout.global.weight", "outcome.readout.global.bias",
-        oGlobAct, frames, a.global_actions * o.ending_classes, o.width,
-      );
-      {
-        const oaPipe = this.pipelines.get("outcome_action_softmax")!;
-        const uBuf = this.makeUniformU32([frames, a.actions, a.tile_keys * a.tile_families, o.ending_classes]);
-        ephemeral.push(uBuf);
-        const pass = enc.beginComputePass();
-        pass.setPipeline(oaPipe);
-        pass.setBindGroup(
-          0,
-          this.device.createBindGroup({
-            layout: oaPipe.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uBuf } },
-              { binding: 1, resource: { buffer: oTileAct } },
-              { binding: 2, resource: { buffer: oGlobAct } },
-              { binding: 3, resource: { buffer: maskBuf } },
-              { binding: 4, resource: { buffer: oActProbs } },
-            ],
-          }),
-        );
-        pass.dispatchWorkgroups(Math.ceil((frames * a.actions) / 64), 1, 1);
-        pass.end();
-      }
-      this.dispatchGemm(
-        enc, ephemeral, oTileRows, "outcome.tile_danger.weight", "outcome.tile_danger.bias",
-        oTdRaw, frames * a.tile_keys, 2 * ot, o.width,
-      );
-      {
-        const tdPipe = this.pipelines.get("outcome_tile_danger_softmax")!;
-        const uBuf = this.makeUniformU32([
-          frames, a.tile_keys, this.manifest.riichi.red_tile_rows.length, o.opponents, o.tile_danger_classes, 0, 0, 0,
-        ]);
-        ephemeral.push(uBuf);
-        const pass = enc.beginComputePass();
-        pass.setPipeline(tdPipe);
-        pass.setBindGroup(
-          0,
-          this.device.createBindGroup({
-            layout: tdPipe.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uBuf } },
-              { binding: 1, resource: { buffer: oTdRaw } },
-              { binding: 2, resource: { buffer: this.redRowsBuffer } },
-              { binding: 3, resource: { buffer: oTdProbs } },
-            ],
-          }),
-        );
-        pass.dispatchWorkgroups(Math.ceil((frames * this.manifest.riichi.physical_tiles * o.opponents) / 64), 1, 1);
-        pass.end();
-      }
-
-      // Both state heads read the normalized register. Share one readback.
-      const valueBytes = frames * o.value_bins * 4;
-      const value = this.allocStorage(valueBytes);
-      const temperature = this.allocStorage(frames * 4);
-      ephemeral.push(value, temperature);
-      this.dispatchGemm(enc, ephemeral, oRegRows, "outcome.value.weight", "outcome.value.bias",
-        value, frames, o.value_bins, o.width);
-      this.dispatchGemm(enc, ephemeral, oRegRows, "outcome.temperature.weight", "outcome.temperature.bias",
-        temperature, frames, 1, o.width);
-      readState = this.device.createBuffer({ size: valueBytes + frames * 4, usage: GPU_USAGE_COPY_DST | GPU_USAGE_MAP_READ });
-      enc.copyBufferToBuffer(value, 0, readState, 0, valueBytes);
-      enc.copyBufferToBuffer(temperature, 0, readState, valueBytes, frames * 4);
-
-      outActBytes = frames * a.actions * o.ending_classes * 4;
-      outTileBytes = frames * this.manifest.riichi.physical_tiles * ot * 4;
-      readOutAct = this.device.createBuffer({ size: outActBytes, usage: GPU_USAGE_COPY_DST | GPU_USAGE_MAP_READ });
-      readOutTile = this.device.createBuffer({ size: outTileBytes, usage: GPU_USAGE_COPY_DST | GPU_USAGE_MAP_READ });
-      enc.copyBufferToBuffer(oActProbs, 0, readOutAct, 0, outActBytes);
-      enc.copyBufferToBuffer(oTdProbs, 0, readOutTile, 0, outTileBytes);
+      } else plan?.destroy();
     }
-
-    // 5. Atomic post-attention Ring KV commit (commits only the retained final min(frames, ringCap) suffix).
-    if (writeRing) {
-      const rcPipe = this.pipelines.get("temporal_ring_commit")!;
-      const keepFrames = Math.min(frames, ringCap);
-      const kvTotal = keepFrames * a.keys * a.temporal_kv_heads * a.temporal_head_dim;
-      for (let i = 0; i < a.layers; i++) {
-        const uBuf = this.makeUniformU32([
-          frames, a.keys, a.temporal_kv_heads, a.temporal_head_dim, ringCap, ring.position, i, 0,
-        ]);
-        ephemeral.push(uBuf);
-        const pass = enc.beginComputePass();
-        pass.setPipeline(rcPipe);
-        pass.setBindGroup(
-          0,
-          this.device.createBindGroup({
-            layout: rcPipe.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uBuf } },
-              { binding: 1, resource: { buffer: tapTK[i] } },
-              { binding: 2, resource: { buffer: tapTV[i] } },
-              { binding: 3, resource: { buffer: ring.kvBuffer } },
-            ],
-          }),
-        );
-        pass.dispatchWorkgroups(Math.ceil(kvTotal / 64), 1, 1);
-        pass.end();
-      }
-    }
-
-    // Readback buffers for logits & probs (plus optional outcome predictions).
-    const outBytes = frames * a.actions * 4;
-    const readLogits = this.device.createBuffer({ size: outBytes, usage: GPU_USAGE_COPY_DST | GPU_USAGE_MAP_READ });
-    const readProbs = this.device.createBuffer({ size: outBytes, usage: GPU_USAGE_COPY_DST | GPU_USAGE_MAP_READ });
-    enc.copyBufferToBuffer(logitsBuf, 0, readLogits, 0, outBytes);
-    enc.copyBufferToBuffer(probsBuf, 0, readProbs, 0, outBytes);
-    this.device.queue.submit([enc.finish()]);
-
-    const mapJobs: Promise<void>[] = [readLogits.mapAsync(GPU_MAP_READ), readProbs.mapAsync(GPU_MAP_READ)];
-    if (readOutAct && readOutTile && readState) {
-      mapJobs.push(readOutAct.mapAsync(GPU_MAP_READ), readOutTile.mapAsync(GPU_MAP_READ), readState.mapAsync(GPU_MAP_READ));
-    }
-    await Promise.all(mapJobs);
-
-    const logits = new Float32Array(readLogits.getMappedRange(0, outBytes).slice(0));
-    const probabilities = new Float32Array(readProbs.getMappedRange(0, outBytes).slice(0));
-    readLogits.unmap();
-    readProbs.unmap();
-    readLogits.destroy();
-    readProbs.destroy();
-
-    let outcomeActionProbs: Float32Array | undefined;
-    let outcomeTileDanger: Float32Array | undefined;
-    let outcomeValueProbs: Float32Array | undefined;
-    let outcomeTemperature: Float32Array | undefined;
-    if (readOutAct && readOutTile && readState) {
-      outcomeActionProbs = new Float32Array(readOutAct.getMappedRange(0, outActBytes).slice(0));
-      outcomeTileDanger = new Float32Array(readOutTile.getMappedRange(0, outTileBytes).slice(0));
-      const o = this.manifest.outcome!;
-      const state = new Float32Array(readState.getMappedRange(0, frames * (o.value_bins + 1) * 4).slice(0));
-      outcomeValueProbs = state.subarray(0, frames * o.value_bins);
-      outcomeTemperature = state.subarray(frames * o.value_bins);
-      normalizeState(o, outcomeValueProbs, outcomeTemperature);
-      readState.unmap();
-      readState.destroy();
-      readOutAct.unmap();
-      readOutTile.unmap();
-      readOutAct.destroy();
-      readOutTile.destroy();
-    }
-    for (const buf of ephemeral) buf.destroy();
-
-    if (writeRing) {
-      ring.position += frames;
-      ring.validLength = Math.min(ring.validLength + frames, ringCap);
-    }
-
-    return { frames, logits, probabilities, outcomeActionProbs, outcomeTileDanger, outcomeValueProbs, outcomeTemperature };
   }
 
   public async advance(
@@ -1101,8 +912,9 @@ export class WebGpuMikiriBackend implements MikiriComputeBackend {
     legalMasks: Uint8Array,
     frames: number,
     withOutcome: boolean,
+    results: ForwardSelection = "all",
   ): Promise<ForwardOutput> {
-    return this.runCore(ring as WebGpuRing, cells, legalMasks, frames, true, withOutcome);
+    return this.runCore(ring as WebGpuRing, cells, legalMasks, frames, true, withOutcome, results);
   }
 
   public async probe(
@@ -1111,11 +923,15 @@ export class WebGpuMikiriBackend implements MikiriComputeBackend {
     legalMasks: Uint8Array,
     frames: number,
     withOutcome: boolean,
+    results: ForwardSelection = "all",
   ): Promise<ForwardOutput> {
-    return this.runCore(parentRing as WebGpuRing, cells, legalMasks, frames, false, withOutcome);
+    return this.runCore(parentRing as WebGpuRing, cells, legalMasks, frames, false, withOutcome, results);
   }
 
   public destroy(): void {
+    this.destroyed = true;
+    for (const plan of this.idle) plan.destroy();
+    this.idle.length = 0;
     for (const buf of this.weightBuffers.values()) buf.destroy();
     this.weightBuffers.clear();
     this.zeroBiasBuffer.destroy();

@@ -1141,60 +1141,60 @@ SessionStepResult MjaiSession::feed_json(std::string_view mjai_json, bool with_o
     const int32_t S = state_.slots();
     const int32_t A = state_.actions();
 
-    std::vector<int16_t> chunk_cells;
-    std::vector<uint8_t> chunk_masks;
-    int32_t chunk_frames = 0;
-    ForwardResult last_fwd;
-    std::vector<uint8_t> last_mask(static_cast<size_t>(A), 0);
+    std::vector<int16_t> cells;
+    std::vector<uint8_t> masks;
+    int32_t frames = 0;
     int32_t total_frames = 0;
-    bool has_active_frame = false;
-
-    auto flush_chunk = [&]() {
-        if (chunk_frames == 0) return;
-        runner_.advance(ring_, chunk_cells.data(), chunk_masks.data(), chunk_frames, with_outcome, ws_, last_fwd);
-        std::memcpy(last_mask.data(), chunk_masks.data() + static_cast<size_t>(chunk_frames - 1) * A, static_cast<size_t>(A));
-        total_frames += chunk_frames;
-        has_active_frame = true;
-        chunk_cells.clear();
-        chunk_masks.clear();
-        chunk_frames = 0;
+    ForwardResult fwd;
+    auto forward = [&]() {
+        const RingHistory* read = &ring_;
+        RingHistory* write = &ring_;
+        runner_.run_batch_impl(1, &read, &write, cells.data(), masks.data(), frames,
+                               with_outcome, ws_, fwd, true);
     };
 
-    for (size_t ei = 0; ei < events.size(); ++ei) {
-        const JsonValue* ev = events[ei];
-        const bool is_last_ev = (ei + 1 == events.size());
-        const auto& type = ev->at("type").as_string("type");
-        if (type == "start_game" || type == "start_kyoku") {
-            flush_chunk();
-            has_active_frame = false;
-        }
-        if (pending_riichi_ >= 0 && type == "reach") {
-            flush_chunk();
-            SessionStepResult cached;
-            if (consume_pending_riichi(*ev, total_frames, cached)) {
-                if (is_last_ev) return cached;
+    try {
+        for (size_t ei = 0; ei < events.size(); ++ei) {
+            const auto& ev = *events[ei];
+            const auto& type = ev.at("type").as_string("type");
+            if (type == "start_game" || type == "start_kyoku") {
+                if (frames && with_outcome && !model_->has_outcome()) forward();
+                apply_event_only(ev);
+                frames = 0;
+                cells.clear();
+                masks.clear();
                 continue;
             }
+            if (pending_riichi_ >= 0 && type == "reach") {
+                SessionStepResult cached;
+                if (consume_pending_riichi(ev, total_frames, cached)) {
+                    if (ei + 1 == events.size()) return cached;
+                    continue;
+                }
+            }
+            if (apply_event_only(ev)) {
+                const size_t c_off = cells.size();
+                const size_t m_off = masks.size();
+                cells.resize(c_off + static_cast<size_t>(K) * S);
+                masks.resize(m_off + static_cast<size_t>(A));
+                project_current(cells.data() + c_off, masks.data() + m_off);
+                ++frames;
+                ++total_frames;
+            }
         }
-        if (apply_event_only(*ev)) {
-            const auto& dist = ensure_distances();
-            const size_t c_off = chunk_cells.size();
-            const size_t m_off = chunk_masks.size();
-            chunk_cells.resize(c_off + static_cast<size_t>(K) * S);
-            chunk_masks.resize(m_off + static_cast<size_t>(A));
-            project_actor_observation(state_, cfg_.seat, dist, chunk_cells.data() + c_off);
-            compute_legal_mask(state_, cfg_.seat, dist, chunk_masks.data() + m_off);
-            ++chunk_frames;
-        }
+    } catch (...) {
+        if (frames && (!with_outcome || model_->has_outcome())) forward();
+        throw;
     }
 
-    flush_chunk();
-    if (!has_active_frame) {
+    if (!frames) {
         SessionStepResult idle;
         idle.frames_consumed = total_frames;
         return idle;
     }
-    return build_result_from_forward(last_fwd, state_, last_mask.data(), total_frames, true, &pending_riichi_);
+    forward();
+    return build_result_from_forward(fwd, state_, masks.data() + masks.size() - A,
+                                     total_frames, true, &pending_riichi_);
 }
 
 SessionStepResult MjaiSession::probe_json(std::string_view mjai_json, bool with_outcome) const {
@@ -1234,12 +1234,18 @@ SessionStepResult MjaiSession::probe_json(std::string_view mjai_json, bool with_
         }
     }
     if (frames == 0) return SessionStepResult{};
+    const uint8_t* last_mask = masks.data() + masks.size() - A;
+    if (!with_outcome && last_mask[A - 1]) {
+        SessionStepResult idle;
+        idle.frames_consumed = frames;
+        return idle;
+    }
 
     Workspace local_ws;
     ForwardResult fwd;
-    runner_.probe(ring_, cells.data(), masks.data(), frames, with_outcome, local_ws, fwd);
-    return build_result_from_forward(
-        fwd, branch.state(), masks.data() + static_cast<size_t>(frames - 1) * A, frames, false, nullptr);
+    const RingHistory* read = &ring_;
+    runner_.run_batch_impl(1, &read, nullptr, cells.data(), masks.data(), frames, with_outcome, local_ws, fwd, true);
+    return build_result_from_forward(fwd, branch.state(), last_mask, frames, false, nullptr);
 }
 
 bool MjaiSession::consume_pending_riichi_json(

@@ -7,11 +7,14 @@
 //   - Embeddings, RMSNorms, RoPE, softmax, and ReLU^2 activation squares stay strictly in FP32
 //     to guarantee zero FP16 overflow on squared activations.
 
-// ---------------------------------------------------------------------------
+override ATTN_KEYS: u32 = 0u;
+override TEMPORAL_DIM: u32 = 0u;
+override SPATIAL_DIM: u32 = 0u;
+
 // 1. Field Embedding Sum + Key Bias + Norm-Preserving Alpha Rotation
 // ---------------------------------------------------------------------------
 
-struct EmbedParams {
+struct MikiriEmbedParams {
     frames: u32,
     keys: u32,
     slots: u32,
@@ -19,10 +22,10 @@ struct EmbedParams {
     cell_vocab: u32,
     log_alpha: f32,
     rope_base: f32,
-    _pad: u32,
+    first_frame: u32,
 };
 
-@group(0) @binding(0) var<uniform> embed_params: EmbedParams;
+@group(0) @binding(0) var<uniform> embed_params: MikiriEmbedParams;
 // Cells packed as i32 [frames * keys * slots] (-1 = absent).
 @group(0) @binding(1) var<storage, read> embed_cells: array<i32>;
 @group(0) @binding(2) var<storage, read> embed_cell_table: array<f32>;  // [cell_vocab, width]
@@ -39,7 +42,7 @@ fn embed_and_rotate(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let key_idx = row % embed_params.keys;
-    let slot_base = row * embed_params.slots;
+    let slot_base = (row + embed_params.first_frame * embed_params.keys) * embed_params.slots;
 
     var v0 = embed_key_table[key_idx * embed_params.width + j];
     var v1 = embed_key_table[key_idx * embed_params.width + (half_d + j)];
@@ -64,18 +67,17 @@ fn embed_and_rotate(@builtin(global_invocation_id) gid: vec3<u32>) {
     embed_out[out_base + (half_d + j)] = v1 * c + v0 * sn;
 }
 
-// ---------------------------------------------------------------------------
 // 2. FP32 RMSNorm (weightless pre-folded or weighted output_norm)
 // ---------------------------------------------------------------------------
 
-struct RmsNormParams {
+struct MikiriRmsNormParams {
     rows: u32,
     dim: u32,
     use_weight: u32,
     eps: f32,
 };
 
-@group(0) @binding(0) var<uniform> rms_params: RmsNormParams;
+@group(0) @binding(0) var<uniform> rms_params: MikiriRmsNormParams;
 @group(0) @binding(1) var<storage, read> rms_in: array<f32>;
 @group(0) @binding(2) var<storage, read> rms_weight: array<f32>;
 @group(0) @binding(3) var<storage, read_write> rms_out: array<f32>;
@@ -125,118 +127,206 @@ fn rmsnorm(
     }
 }
 
-// ---------------------------------------------------------------------------
 // 3. Tiled F32 x BF16 (and F32 x F32) Matrix Multiplication with FP32 Accum
-//    C[M, N] = A[M, K] @ B[N, K]^T (+ bias[N] if add_bias != 0)
 // ---------------------------------------------------------------------------
 
-struct GemmParams {
+struct MikiriGemmParams {
     m: u32,
     n: u32,
     k: u32,
-    add_bias: u32,
+    flags: u32,
 };
 
-@group(0) @binding(0) var<uniform> gemm_params: GemmParams;
-@group(0) @binding(1) var<storage, read> gemm_a: array<f32>;        // [M, K]
-@group(0) @binding(2) var<storage, read> gemm_b_bf16: array<u32>;   // [N * K / 2] packed BF16
+@group(0) @binding(0) var<uniform> gemm_params: MikiriGemmParams;
+@group(0) @binding(1) var<storage, read> gemm_a: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> gemm_b_bf16: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> gemm_bias: array<f32>;     // [N]
 @group(0) @binding(4) var<storage, read_write> gemm_c: array<f32>;  // [M, N]
 
-fn unpack_bf16_at(linear_idx: u32) -> f32 {
-    let word = gemm_b_bf16[linear_idx >> 1u];
-    let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, (linear_idx & 1u) != 0u);
-    return bitcast<f32>(bits);
+const GEMM_RELU2: u32 = 2u;
+const GEMM_RESIDUAL: u32 = 4u;
+
+fn store_gemm(row: u32, col: u32, dot: f32) {
+    if (row >= gemm_params.m || col >= gemm_params.n) {
+        return;
+    }
+    let index = row * gemm_params.n + col;
+    var x = dot;
+    if ((gemm_params.flags & 1u) != 0u) {
+        x += gemm_bias[col];
+    }
+    if ((gemm_params.flags & GEMM_RELU2) != 0u) {
+        let v = max(x, 0.0);
+        x = v * v;
+    }
+    if ((gemm_params.flags & GEMM_RESIDUAL) != 0u) {
+        x = gemm_c[index] + x;
+    }
+    gemm_c[index] = x;
 }
 
-var<workgroup> tile_a: array<f32, 256>;  // 16 x 16
-var<workgroup> tile_b: array<f32, 256>;  // 16 x 16
+@group(0) @binding(5) var<storage, read> gemm_b_f32: array<vec4<f32>>;
 
-@compute @workgroup_size(16, 16, 1)
+override GEMM_ROWS: u32 = 16u;
+override GEMM_ALIGNED: bool = false;
+var<workgroup> tile_a: array<vec4<f32>, 16u * GEMM_ROWS>;
+var<workgroup> tile_b: array<vec4<f32>, 272>;
+
+fn load_gemm_a(row: u32, k: u32) -> vec4<f32> {
+    if (row >= gemm_params.m || k >= gemm_params.k) {
+        return vec4<f32>(0.0);
+    }
+    let start = row * gemm_params.k + k;
+    if (GEMM_ALIGNED || (gemm_params.k & 3u) == 0u) {
+        return gemm_a[start >> 2u];
+    }
+    var x = vec4<f32>(0.0);
+    for (var lane = 0u; lane < min(4u, gemm_params.k - k); lane++) {
+        let idx = start + lane;
+        x[lane] = gemm_a[idx >> 2u][idx & 3u];
+    }
+    return x;
+}
+
+fn load_gemm_b_bf16(row: u32, k: u32) -> vec4<f32> {
+    if (row >= gemm_params.n || k >= gemm_params.k) {
+        return vec4<f32>(0.0);
+    }
+    let start = row * gemm_params.k + k;
+    if (GEMM_ALIGNED || (gemm_params.k & 3u) == 0u) {
+        let word = gemm_b_bf16[start >> 2u];
+        return bitcast<vec4<f32>>(vec4<u32>(
+            word.x << 16u, word.x & 0xffff0000u, word.y << 16u, word.y & 0xffff0000u));
+    }
+    var x = vec4<f32>(0.0);
+    for (var lane = 0u; lane < min(4u, gemm_params.k - k); lane++) {
+        let idx = start + lane;
+        let word = gemm_b_bf16[idx >> 2u][(idx >> 1u) & 1u];
+        x[lane] = bitcast<f32>(select(word << 16u, word & 0xffff0000u, (idx & 1u) != 0u));
+    }
+    return x;
+}
+
+fn load_gemm_b_f32(row: u32, k: u32) -> vec4<f32> {
+    if (row >= gemm_params.n || k >= gemm_params.k) {
+        return vec4<f32>(0.0);
+    }
+    let start = row * gemm_params.k + k;
+    if (GEMM_ALIGNED || (gemm_params.k & 3u) == 0u) {
+        return gemm_b_f32[start >> 2u];
+    }
+    var x = vec4<f32>(0.0);
+    for (var lane = 0u; lane < min(4u, gemm_params.k - k); lane++) {
+        let idx = start + lane;
+        x[lane] = gemm_b_f32[idx >> 2u][idx & 3u];
+    }
+    return x;
+}
+
+fn stage_gemm_a(row: u32, slot: u32, k: u32) {
+    tile_a[slot] = load_gemm_a(row, k);
+    tile_a[slot + 128u] = load_gemm_a(row + 8u, k);
+    if (GEMM_ROWS == 32u) {
+        tile_a[slot + 256u] = load_gemm_a(row + 16u, k);
+        tile_a[slot + 384u] = load_gemm_a(row + 24u, k);
+    }
+}
+
+fn accumulate_four(sum: f32, x: vec4<f32>, w: vec4<f32>) -> f32 {
+    var acc = sum;
+    acc += x.x * w.x;
+    acc += x.y * w.y;
+    acc += x.z * w.z;
+    acc += x.w * w.w;
+    return acc;
+}
+
+@compute @workgroup_size(16, 8, 1)
 fn gemm_bf16(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row = wg.y * 16u + lid.y;
-    let col = wg.x * 16u + lid.x;
-    var acc: f32 = 0.0;
-
-    let num_tiles = (gemm_params.k + 15u) / 16u;
-    for (var t: u32 = 0u; t < num_tiles; t = t + 1u) {
-        let k_a = t * 16u + lid.x;
-        let k_b = t * 16u + lid.y;
-        var a_val: f32 = 0.0;
-        if (row < gemm_params.m && k_a < gemm_params.k) {
-            a_val = gemm_a[row * gemm_params.k + k_a];
-        }
-        var b_val: f32 = 0.0;
-        if (col < gemm_params.n && k_b < gemm_params.k) {
-            b_val = unpack_bf16_at(col * gemm_params.k + k_b);
-        }
-        tile_a[lid.y * 16u + lid.x] = a_val;
-        tile_b[lid.y * 16u + lid.x] = b_val;
+    let row = wg.y * GEMM_ROWS + lid.y;
+    let col = wg.x * 16u + lid.y;
+    let slot = lid.y * 16u + lid.x;
+    var acc0 = 0.0;
+    var acc1 = 0.0;
+    var acc2 = 0.0;
+    var acc3 = 0.0;
+    for (var base = 0u; base < gemm_params.k; base += 64u) {
+        let k = base + 4u * lid.x;
+        stage_gemm_a(row, slot, k);
+        tile_b[lid.y * 17u + lid.x] = load_gemm_b_bf16(col, k);
+        tile_b[(lid.y + 8u) * 17u + lid.x] = load_gemm_b_bf16(col + 8u, k);
         workgroupBarrier();
-
-        for (var kk: u32 = 0u; kk < 16u; kk = kk + 1u) {
-            acc = acc + tile_a[lid.y * 16u + kk] * tile_b[kk * 16u + lid.x];
+        for (var j = 0u; j < 16u; j++) {
+            let w = tile_b[lid.x * 17u + j];
+            let x0 = tile_a[lid.y * 16u + j];
+            acc0 = accumulate_four(acc0, x0, w);
+            let x1 = tile_a[lid.y * 16u + j + 128u];
+            acc1 = accumulate_four(acc1, x1, w);
+            if (GEMM_ROWS == 32u) {
+                let x2 = tile_a[lid.y * 16u + j + 256u];
+                acc2 = accumulate_four(acc2, x2, w);
+                let x3 = tile_a[lid.y * 16u + j + 384u];
+                acc3 = accumulate_four(acc3, x3, w);
+            }
         }
         workgroupBarrier();
     }
-
-    if (row < gemm_params.m && col < gemm_params.n) {
-        if (gemm_params.add_bias != 0u) {
-            acc = acc + gemm_bias[col];
-        }
-        gemm_c[row * gemm_params.n + col] = acc;
+    store_gemm(row, wg.x * 16u + lid.x, acc0);
+    store_gemm(row + 8u, wg.x * 16u + lid.x, acc1);
+    if (GEMM_ROWS == 32u) {
+        store_gemm(row + 16u, wg.x * 16u + lid.x, acc2);
+        store_gemm(row + 24u, wg.x * 16u + lid.x, acc3);
     }
 }
 
-@group(0) @binding(5) var<storage, read> gemm_b_f32: array<f32>;
-
-@compute @workgroup_size(16, 16, 1)
+@compute @workgroup_size(16, 8, 1)
 fn gemm_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row = wg.y * 16u + lid.y;
-    let col = wg.x * 16u + lid.x;
-    var acc: f32 = 0.0;
-
-    let num_tiles = (gemm_params.k + 15u) / 16u;
-    for (var t: u32 = 0u; t < num_tiles; t = t + 1u) {
-        let k_a = t * 16u + lid.x;
-        let k_b = t * 16u + lid.y;
-        var a_val: f32 = 0.0;
-        if (row < gemm_params.m && k_a < gemm_params.k) {
-            a_val = gemm_a[row * gemm_params.k + k_a];
-        }
-        var b_val: f32 = 0.0;
-        if (col < gemm_params.n && k_b < gemm_params.k) {
-            b_val = gemm_b_f32[col * gemm_params.k + k_b];
-        }
-        tile_a[lid.y * 16u + lid.x] = a_val;
-        tile_b[lid.y * 16u + lid.x] = b_val;
+    let row = wg.y * GEMM_ROWS + lid.y;
+    let col = wg.x * 16u + lid.y;
+    let slot = lid.y * 16u + lid.x;
+    var acc0 = 0.0;
+    var acc1 = 0.0;
+    var acc2 = 0.0;
+    var acc3 = 0.0;
+    for (var base = 0u; base < gemm_params.k; base += 64u) {
+        let k = base + 4u * lid.x;
+        stage_gemm_a(row, slot, k);
+        tile_b[lid.y * 17u + lid.x] = load_gemm_b_f32(col, k);
+        tile_b[(lid.y + 8u) * 17u + lid.x] = load_gemm_b_f32(col + 8u, k);
         workgroupBarrier();
-
-        for (var kk: u32 = 0u; kk < 16u; kk = kk + 1u) {
-            acc = acc + tile_a[lid.y * 16u + kk] * tile_b[kk * 16u + lid.x];
+        for (var j = 0u; j < 16u; j++) {
+            let w = tile_b[lid.x * 17u + j];
+            let x0 = tile_a[lid.y * 16u + j];
+            acc0 = accumulate_four(acc0, x0, w);
+            let x1 = tile_a[lid.y * 16u + j + 128u];
+            acc1 = accumulate_four(acc1, x1, w);
+            if (GEMM_ROWS == 32u) {
+                let x2 = tile_a[lid.y * 16u + j + 256u];
+                acc2 = accumulate_four(acc2, x2, w);
+                let x3 = tile_a[lid.y * 16u + j + 384u];
+                acc3 = accumulate_four(acc3, x3, w);
+            }
         }
         workgroupBarrier();
     }
-
-    if (row < gemm_params.m && col < gemm_params.n) {
-        if (gemm_params.add_bias != 0u) {
-            acc = acc + gemm_bias[col];
-        }
-        gemm_c[row * gemm_params.n + col] = acc;
+    store_gemm(row, wg.x * 16u + lid.x, acc0);
+    store_gemm(row + 8u, wg.x * 16u + lid.x, acc1);
+    if (GEMM_ROWS == 32u) {
+        store_gemm(row + 16u, wg.x * 16u + lid.x, acc2);
+        store_gemm(row + 24u, wg.x * 16u + lid.x, acc3);
     }
 }
 
-// ---------------------------------------------------------------------------
 // 4. Temporal QK-Norm + RoPE + Ring KV Write (or Read-Only Probe Overlay)
 // ---------------------------------------------------------------------------
 
-struct TemporalPrepParams {
+struct MikiriTemporalPrepParams {
     frames: u32,
     keys: u32,
     h_q: u32,
@@ -251,7 +341,7 @@ struct TemporalPrepParams {
     _pad: u32,
 };
 
-@group(0) @binding(0) var<uniform> tprep: TemporalPrepParams;
+@group(0) @binding(0) var<uniform> tprep: MikiriTemporalPrepParams;
 @group(0) @binding(1) var<storage, read> tprep_qkv: array<f32>;         // [frames * keys, (h_q + 2*h_kv)*d]
 @group(0) @binding(2) var<storage, read> tprep_q_norm: array<f32>;      // [d]
 @group(0) @binding(3) var<storage, read> tprep_k_norm: array<f32>;      // [d]
@@ -261,90 +351,72 @@ struct TemporalPrepParams {
 // Resident GPU RingHistory: [layers, 2 (K/V), keys * h_kv, ring_cap, d] in FP32.
 @group(0) @binding(7) var<storage, read_write> tprep_ring_kv: array<f32>;
 
-@compute @workgroup_size(64, 1, 1)
-fn temporal_qk_norm_rope_write(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let row = gid.x;  // [0 .. frames * keys)
-    let total_rows = tprep.frames * tprep.keys;
-    if (row >= total_rows) {
-        return;
-    }
-    let f = row / tprep.keys;
-    let k_idx = row % tprep.keys;
-    let pos = tprep.base_pos + f;
-    let d = tprep.head_dim;
+@compute @workgroup_size(32, 1, 1)
+fn temporal_qk_norm_rope_write(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let keys = select(tprep.keys, ATTN_KEYS, ATTN_KEYS != 0u);
+    let d = select(tprep.head_dim, TEMPORAL_DIM, TEMPORAL_DIM != 0u);
     let half_d = d / 2u;
-    let qkv_stride = (tprep.h_q + 2u * tprep.h_kv) * d;
-    let qkv_base = row * qkv_stride;
-
-    // 1. Normalize + RoPE Q heads.
-    for (var h: u32 = 0u; h < tprep.h_q; h = h + 1u) {
-        let src = qkv_base + h * d;
-        var sq: f32 = 0.0;
-        for (var i: u32 = 0u; i < d; i = i + 1u) {
+    let heads = tprep.h_q + tprep.h_kv;
+    let kv_slots = keys * tprep.h_kv;
+    for (var idx = wg.x; idx < tprep.frames * keys * heads; idx += grid.x) {
+        let row = idx / heads;
+        let h = idx % heads;
+        let pos = tprep.base_pos + row / keys;
+        let src = (row * (heads + tprep.h_kv) + h) * d;
+        var sq = 0.0;
+        for (var i = 0u; i < d; i++) {
             let v = tprep_qkv[src + i];
-            sq = sq + v * v;
+            sq += v * v;
         }
-        let inv_rms = inverseSqrt(sq / f32(d) + tprep.rms_eps);
-        let dst = (row * tprep.h_q + h) * d;
-        for (var j: u32 = 0u; j < half_d; j = j + 1u) {
-            let x0 = tprep_qkv[src + j] * inv_rms * tprep_q_norm[j];
-            let x1 = tprep_qkv[src + half_d + j] * inv_rms * tprep_q_norm[half_d + j];
-            let angle = f32(pos) / pow(tprep.rope_base, f32(j) / f32(half_d));
+        let inv_rms = inverseSqrt(sq / f32(tprep.head_dim) + tprep.rms_eps);
+        for (var j = lane; j < half_d; j += 32u) {
+            let angle = f32(pos) / pow(tprep.rope_base, f32(j) / f32(tprep.head_dim / 2u));
             let c = cos(angle);
             let sn = sin(angle);
-            tprep_q_out[dst + j] = x0 * c - x1 * sn;
-            tprep_q_out[dst + half_d + j] = x1 * c + x0 * sn;
-        }
-    }
-
-    // 2. Normalize + RoPE K heads, copy V heads, and optionally write to ring_kv.
-    let kv_slots = tprep.keys * tprep.h_kv;
-    let layer_stride = 2u * kv_slots * tprep.ring_cap * d;
-    let ring_slot = pos % tprep.ring_cap;
-
-    for (var h: u32 = 0u; h < tprep.h_kv; h = h + 1u) {
-        let k_src = qkv_base + (tprep.h_q + h) * d;
-        let v_src = qkv_base + (tprep.h_q + tprep.h_kv + h) * d;
-        var sq: f32 = 0.0;
-        for (var i: u32 = 0u; i < d; i = i + 1u) {
-            let v = tprep_qkv[k_src + i];
-            sq = sq + v * v;
-        }
-        let inv_rms = inverseSqrt(sq / f32(d) + tprep.rms_eps);
-        let dst = (row * tprep.h_kv + h) * d;
-        let kv_line = k_idx * tprep.h_kv + h;
-        let ring_k_base = tprep.layer_idx * layer_stride + (kv_line * tprep.ring_cap + ring_slot) * d;
-        let ring_v_base = tprep.layer_idx * layer_stride + kv_slots * tprep.ring_cap * d + (kv_line * tprep.ring_cap + ring_slot) * d;
-
-        for (var j: u32 = 0u; j < half_d; j = j + 1u) {
-            let x0 = tprep_qkv[k_src + j] * inv_rms * tprep_k_norm[j];
-            let x1 = tprep_qkv[k_src + half_d + j] * inv_rms * tprep_k_norm[half_d + j];
-            let angle = f32(pos) / pow(tprep.rope_base, f32(j) / f32(half_d));
-            let c = cos(angle);
-            let sn = sin(angle);
-            let rk0 = x0 * c - x1 * sn;
-            let rk1 = x1 * c + x0 * sn;
-            tprep_k_new[dst + j] = rk0;
-            tprep_k_new[dst + half_d + j] = rk1;
-            let v0 = tprep_qkv[v_src + j];
-            let v1 = tprep_qkv[v_src + half_d + j];
-            tprep_v_new[dst + j] = v0;
-            tprep_v_new[dst + half_d + j] = v1;
-            if (tprep.write_ring != 0u) {
-                tprep_ring_kv[ring_k_base + j] = rk0;
-                tprep_ring_kv[ring_k_base + half_d + j] = rk1;
-                tprep_ring_kv[ring_v_base + j] = v0;
-                tprep_ring_kv[ring_v_base + half_d + j] = v1;
+            let x0 = tprep_qkv[src + j] * inv_rms;
+            let x1 = tprep_qkv[src + half_d + j] * inv_rms;
+            if (h < tprep.h_q) {
+                let dst = (row * tprep.h_q + h) * d + j;
+                let q0 = x0 * tprep_q_norm[j];
+                let q1 = x1 * tprep_q_norm[half_d + j];
+                tprep_q_out[dst] = q0 * c - q1 * sn;
+                tprep_q_out[dst + half_d] = q1 * c + q0 * sn;
+            } else {
+                let kv_h = h - tprep.h_q;
+                let dst = (row * tprep.h_kv + kv_h) * d + j;
+                let k0 = x0 * tprep_k_norm[j];
+                let k1 = x1 * tprep_k_norm[half_d + j];
+                let rk0 = k0 * c - k1 * sn;
+                let rk1 = k1 * c + k0 * sn;
+                let v_src = src + tprep.h_kv * d + j;
+                let v0 = tprep_qkv[v_src];
+                let v1 = tprep_qkv[v_src + half_d];
+                tprep_k_new[dst] = rk0;
+                tprep_k_new[dst + half_d] = rk1;
+                tprep_v_new[dst] = v0;
+                tprep_v_new[dst + half_d] = v1;
+                if (tprep.write_ring != 0u) {
+                    let line = 2u * tprep.layer_idx * kv_slots + (row % keys) * tprep.h_kv + kv_h;
+                    let key = (line * tprep.ring_cap + pos % tprep.ring_cap) * d + j;
+                    let value = key + kv_slots * tprep.ring_cap * d;
+                    tprep_ring_kv[key] = rk0;
+                    tprep_ring_kv[key + half_d] = rk1;
+                    tprep_ring_kv[value] = v0;
+                    tprep_ring_kv[value + half_d] = v1;
+                }
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
 // 5. Causal Sliding-Window Temporal GQA over RingHistory + Current Chunk
 // ---------------------------------------------------------------------------
 
-struct TemporalAttnParams {
+struct MikiriTemporalAttnParams {
     frames: u32,
     keys: u32,
     h_q: u32,
@@ -355,119 +427,142 @@ struct TemporalAttnParams {
     base_pos: u32,
     valid_hist: u32,    // min(base_pos, ring_cap)
     layer_idx: u32,
-    _pad0: u32,
-    _pad1: u32,
+    first_frame: u32,
+    first_query: u32,
 };
 
-@group(0) @binding(0) var<uniform> tattn: TemporalAttnParams;
+@group(0) @binding(0) var<uniform> tattn: MikiriTemporalAttnParams;
 @group(0) @binding(1) var<storage, read> tattn_q: array<f32>;       // [frames * keys * h_q, d]
 @group(0) @binding(2) var<storage, read> tattn_k_new: array<f32>;   // [frames * keys * h_kv, d]
 @group(0) @binding(3) var<storage, read> tattn_v_new: array<f32>;   // [frames * keys * h_kv, d]
 @group(0) @binding(4) var<storage, read> tattn_ring_kv: array<f32>; // [layers, 2, keys*h_kv, ring_cap, d]
 @group(0) @binding(5) var<storage, read_write> tattn_out: array<f32>; // [frames * keys, h_q * d]
 
+const ATTENTION_TILE: u32 = 256u;
+var<workgroup> temporal_scores: array<vec2<f32>, ATTENTION_TILE>;
+var<workgroup> value_offsets: array<u32, ATTENTION_TILE>;
+
+fn temporal_dim() -> u32 {
+    return select(tattn.head_dim, TEMPORAL_DIM, TEMPORAL_DIM != 0u);
+}
+
+fn temporal_offset(pos: u32, stream: u32) -> u32 {
+    let keys = select(tattn.keys, ATTN_KEYS, ATTN_KEYS != 0u);
+    let streams = keys * tattn.h_kv;
+    if (pos >= tattn.base_pos) {
+        return ((pos - tattn.base_pos) * streams + stream) * temporal_dim();
+    }
+    let line = 2u * tattn.layer_idx * streams + stream;
+    return (line * tattn.ring_cap + pos % tattn.ring_cap) * temporal_dim();
+}
+
+fn temporal_dot(pos: u32, stream: u32, q: vec2<u32>) -> vec2<f32> {
+    let d = temporal_dim();
+    let key = temporal_offset(pos, stream);
+    var dot = vec2<f32>(0.0);
+    if (pos >= tattn.base_pos) {
+        for (var i = 0u; i < d; i++) {
+            dot += vec2<f32>(tattn_q[q.x + i], tattn_q[q.y + i]) * tattn_k_new[key + i];
+        }
+    } else {
+        for (var i = 0u; i < d; i++) {
+            dot += vec2<f32>(tattn_q[q.x + i], tattn_q[q.y + i]) * tattn_ring_kv[key + i];
+        }
+    }
+    return dot * inverseSqrt(f32(tattn.head_dim));
+}
+
 @compute @workgroup_size(64, 1, 1)
-fn temporal_gqa_attend(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let total = tattn.frames * tattn.keys * tattn.h_q;
-    if (idx >= total) {
-        return;
-    }
-    let h = idx % tattn.h_q;
-    let row = idx / tattn.h_q;
-    let f = row / tattn.keys;
-    let k_idx = row % tattn.keys;
-    let kv_h = h / (tattn.h_q / tattn.h_kv);
-    let d = tattn.head_dim;
-    let q_base = idx * d;
-    let scale = inverseSqrt(f32(d));
-
-    let cur_pos = tattn.base_pos + f;
-    let total_avail = tattn.valid_hist + f + 1u;
-    let attend_len = min(total_avail, tattn.window);
-    let start_pos = cur_pos + 1u - attend_len;
-
-    let kv_slots = tattn.keys * tattn.h_kv;
-    let layer_stride = 2u * kv_slots * tattn.ring_cap * d;
-    let kv_line = k_idx * tattn.h_kv + kv_h;
-
-    // Pass 1: find max score for numerically stable FP32 softmax.
-    var max_score: f32 = -1.0e30;
-    for (var s: u32 = 0u; s < attend_len; s = s + 1u) {
-        let p = start_pos + s;
-        var dot: f32 = 0.0;
-        if (p >= tattn.base_pos) {
-            let cf = p - tattn.base_pos;
-            let k_base = ((cf * tattn.keys + k_idx) * tattn.h_kv + kv_h) * d;
-            for (var i: u32 = 0u; i < d; i = i + 1u) {
-                dot = dot + tattn_q[q_base + i] * tattn_k_new[k_base + i];
+fn temporal_gqa_attend(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let keys = select(tattn.keys, ATTN_KEYS, ATTN_KEYS != 0u);
+    let repeats = tattn.h_q / tattn.h_kv;
+    let tiles = (repeats + 1u) / 2u;
+    let total = tattn.frames * keys * tattn.h_kv * tiles;
+    let d = temporal_dim();
+    let v_offset = keys * tattn.h_kv * tattn.ring_cap * d;
+    for (var idx = wg.x; idx < total; idx += grid.x) {
+        let row = idx / (tiles * tattn.h_kv);
+        let frame = tattn.first_frame + row / keys;
+        let kv_head = (idx / tiles) % tattn.h_kv;
+        let stream = (row % keys) * tattn.h_kv + kv_head;
+        let len = min(tattn.valid_hist + frame + 1u, tattn.window);
+        let start = tattn.base_pos + frame + 1u - len;
+        let head = idx % tiles * 2u;
+        let count = min(2u, repeats - head);
+        let first = (row * tattn.h_q + kv_head * repeats + head) * d;
+        let q0 = first + tattn.first_query * keys * tattn.h_q * d;
+        let q = vec2<u32>(q0, q0 + (count - 1u) * d);
+        var max_score = vec2<f32>(-1.0e30);
+        for (var base = 0u; base < len; base += ATTENTION_TILE) {
+            let n = min(ATTENTION_TILE, len - base);
+            for (var j = lane; j < n; j += 64u) {
+                temporal_scores[j] = temporal_dot(start + base + j, stream, q);
+                value_offsets[j] = temporal_offset(start + base + j, stream);
             }
-        } else {
-            let slot = p % tattn.ring_cap;
-            let rk_base = tattn.layer_idx * layer_stride + (kv_line * tattn.ring_cap + slot) * d;
-            for (var i: u32 = 0u; i < d; i = i + 1u) {
-                dot = dot + tattn_q[q_base + i] * tattn_ring_kv[rk_base + i];
+            workgroupBarrier();
+            for (var j = 0u; j < n; j++) {
+                max_score = max(max_score, temporal_scores[j]);
+            }
+            workgroupBarrier();
+        }
+
+        for (var col = 0u; col < d; col += 64u) {
+            let i = col + lane;
+            var sum_exp = vec2<f32>(0.0);
+            var value = vec2<f32>(0.0);
+            for (var base = 0u; base < len; base += ATTENTION_TILE) {
+                let n = min(ATTENTION_TILE, len - base);
+                if (len > ATTENTION_TILE) {
+                    for (var j = lane; j < n; j += 64u) {
+                        temporal_scores[j] = temporal_dot(start + base + j, stream, q);
+                        value_offsets[j] = temporal_offset(start + base + j, stream);
+                    }
+                    workgroupBarrier();
+                }
+                if (i < d) {
+                    for (var j = 0u; j < n; j++) {
+                        let pos = start + base + j;
+                        let addr = value_offsets[j] + i;
+                        let w = exp(temporal_scores[j] - max_score);
+                        sum_exp += w;
+                        if (pos >= tattn.base_pos) {
+                            value += w * tattn_v_new[addr];
+                        } else {
+                            value += w * tattn_ring_kv[addr + v_offset];
+                        }
+                    }
+                }
+                workgroupBarrier();
+            }
+            if (i < d) {
+                let result = value * (vec2<f32>(1.0) / sum_exp);
+                for (var h = 0u; h < count; h++) {
+                    tattn_out[first + h * d + i] = result[h];
+                }
             }
         }
-        max_score = max(max_score, dot * scale);
-    }
-
-    // Pass 2: online softmax accumulation into output.
-    let out_base = (row * tattn.h_q + h) * d;
-    for (var i: u32 = 0u; i < d; i = i + 1u) {
-        tattn_out[out_base + i] = 0.0;
-    }
-    var sum_exp: f32 = 0.0;
-    for (var s: u32 = 0u; s < attend_len; s = s + 1u) {
-        let p = start_pos + s;
-        var dot: f32 = 0.0;
-        if (p >= tattn.base_pos) {
-            let cf = p - tattn.base_pos;
-            let k_base = ((cf * tattn.keys + k_idx) * tattn.h_kv + kv_h) * d;
-            for (var i: u32 = 0u; i < d; i = i + 1u) {
-                dot = dot + tattn_q[q_base + i] * tattn_k_new[k_base + i];
-            }
-            let w = exp(dot * scale - max_score);
-            sum_exp = sum_exp + w;
-            for (var i: u32 = 0u; i < d; i = i + 1u) {
-                tattn_out[out_base + i] = tattn_out[out_base + i] + w * tattn_v_new[k_base + i];
-            }
-        } else {
-            let slot = p % tattn.ring_cap;
-            let rk_base = tattn.layer_idx * layer_stride + (kv_line * tattn.ring_cap + slot) * d;
-            let rv_base = tattn.layer_idx * layer_stride + kv_slots * tattn.ring_cap * d + (kv_line * tattn.ring_cap + slot) * d;
-            for (var i: u32 = 0u; i < d; i = i + 1u) {
-                dot = dot + tattn_q[q_base + i] * tattn_ring_kv[rk_base + i];
-            }
-            let w = exp(dot * scale - max_score);
-            sum_exp = sum_exp + w;
-            for (var i: u32 = 0u; i < d; i = i + 1u) {
-                tattn_out[out_base + i] = tattn_out[out_base + i] + w * tattn_ring_kv[rv_base + i];
-            }
-        }
-    }
-    let inv_sum = 1.0 / sum_exp;
-    for (var i: u32 = 0u; i < d; i = i + 1u) {
-        tattn_out[out_base + i] = tattn_out[out_base + i] * inv_sum;
     }
 }
 
-// ---------------------------------------------------------------------------
 // 6. Spatial QK-Norm + Full K x K Multi-Head Attention
 // ---------------------------------------------------------------------------
 
-struct SpatialParams {
+struct MikiriSpatialParams {
     frames: u32,
     keys: u32,
     heads: u32,
     head_dim: u32,
     rms_eps: f32,
-    _pad0: u32,
+    first_kv: u32,
     _pad1: u32,
     _pad2: u32,
 };
 
-@group(0) @binding(0) var<uniform> sp: SpatialParams;
+@group(0) @binding(0) var<uniform> sp: MikiriSpatialParams;
 @group(0) @binding(1) var<storage, read> sp_qkv: array<f32>;         // [frames * keys, 3 * heads * d]
 @group(0) @binding(2) var<storage, read> sp_q_norm: array<f32>;      // [d]
 @group(0) @binding(3) var<storage, read> sp_k_norm: array<f32>;      // [d]
@@ -475,98 +570,105 @@ struct SpatialParams {
 @group(0) @binding(5) var<storage, read_write> sp_k_buf: array<f32>; // [frames * keys * heads, d]
 @group(0) @binding(6) var<storage, read_write> sp_out: array<f32>;   // [frames * keys, heads * d]
 
-@compute @workgroup_size(64, 1, 1)
-fn spatial_qk_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let total = sp.frames * sp.keys * sp.heads;
-    if (idx >= total) {
-        return;
-    }
-    let h = idx % sp.heads;
-    let row = idx / sp.heads;
-    let d = sp.head_dim;
+@compute @workgroup_size(32, 1, 1)
+fn spatial_qk_norm(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let total = sp.frames * select(sp.keys, ATTN_KEYS, ATTN_KEYS != 0u) * sp.heads;
+    let d = select(sp.head_dim, SPATIAL_DIM, SPATIAL_DIM != 0u);
     let sd = sp.heads * d;
-    let q_src = row * 3u * sd + h * d;
-    let k_src = row * 3u * sd + sd + h * d;
+    for (var idx = wg.x; idx < total; idx += grid.x) {
+        let h = idx % sp.heads;
+        let row = idx / sp.heads;
+        let q_src = row * 3u * sd + h * d;
+        let k_src = row * 3u * sd + sd + h * d;
 
-    var sq_q: f32 = 0.0;
-    var sq_k: f32 = 0.0;
-    for (var i: u32 = 0u; i < d; i = i + 1u) {
-        let qv = sp_qkv[q_src + i];
-        let kv = sp_qkv[k_src + i];
-        sq_q = sq_q + qv * qv;
-        sq_k = sq_k + kv * kv;
-    }
-    let inv_q = inverseSqrt(sq_q / f32(d) + sp.rms_eps);
-    let inv_k = inverseSqrt(sq_k / f32(d) + sp.rms_eps);
-    let dst = idx * d;
-    for (var i: u32 = 0u; i < d; i = i + 1u) {
-        sp_q_buf[dst + i] = sp_qkv[q_src + i] * inv_q * sp_q_norm[i];
-        sp_k_buf[dst + i] = sp_qkv[k_src + i] * inv_k * sp_k_norm[i];
+        var sq_q = 0.0;
+        var sq_k = 0.0;
+        for (var i = 0u; i < d; i++) {
+            let qv = sp_qkv[q_src + i];
+            let kv = sp_qkv[k_src + i];
+            sq_q += qv * qv;
+            sq_k += kv * kv;
+        }
+        let inv_q = inverseSqrt(sq_q / f32(sp.head_dim) + sp.rms_eps);
+        let inv_k = inverseSqrt(sq_k / f32(sp.head_dim) + sp.rms_eps);
+        let dst = idx * d;
+        for (var i = lane; i < d; i += 32u) {
+            sp_q_buf[dst + i] = sp_qkv[q_src + i] * inv_q * sp_q_norm[i];
+            sp_k_buf[dst + i] = sp_qkv[k_src + i] * inv_k * sp_k_norm[i];
+        }
     }
 }
 
+var<workgroup> spatial_scores: array<vec4<f32>, 64>;
+
 @compute @workgroup_size(64, 1, 1)
-fn spatial_mha_attend(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let total = sp.frames * sp.keys * sp.heads;
-    if (idx >= total) {
-        return;
-    }
-    let h = idx % sp.heads;
-    let row = idx / sp.heads;
-    let f = row / sp.keys;
-    let d = sp.head_dim;
+fn spatial_mha_attend(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let keys = select(sp.keys, ATTN_KEYS, ATTN_KEYS != 0u);
+    let tiles = (keys + 3u) / 4u;
+    let total = sp.frames * tiles * sp.heads;
+    let d = select(sp.head_dim, SPATIAL_DIM, SPATIAL_DIM != 0u);
     let sd = sp.heads * d;
-    let scale = inverseSqrt(f32(d));
-    let q_base = idx * d;
-
-    var max_s: f32 = -1.0e30;
-    for (var kk: u32 = 0u; kk < sp.keys; kk = kk + 1u) {
-        let k_base = ((f * sp.keys + kk) * sp.heads + h) * d;
-        var dot: f32 = 0.0;
-        for (var i: u32 = 0u; i < d; i = i + 1u) {
-            dot = dot + sp_q_buf[q_base + i] * sp_k_buf[k_base + i];
+    let scale = inverseSqrt(f32(sp.head_dim));
+    for (var idx = wg.x; idx < total; idx += grid.x) {
+        let frame = idx / (sp.heads * tiles);
+        let source_frame = frame + sp.first_kv;
+        let h = idx % sp.heads;
+        let offset = idx / sp.heads % tiles * 4u;
+        let count = min(4u, keys - offset);
+        let q = ((frame * keys + offset) * sp.heads + h) * d;
+        let qs = vec4<u32>(q) + min(vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(count - 1u)) * sd;
+        if (lane < keys) {
+            let k = (source_frame * keys + lane) * sd + h * d;
+            var dot = vec4<f32>(0.0);
+            for (var i = 0u; i < d; i++) {
+                let queries = vec4<f32>(sp_q_buf[qs.x + i], sp_q_buf[qs.y + i],
+                                         sp_q_buf[qs.z + i], sp_q_buf[qs.w + i]);
+                dot += queries * sp_k_buf[k + i];
+            }
+            spatial_scores[lane] = dot * scale;
         }
-        max_s = max(max_s, dot * scale);
-    }
-
-    let out_base = idx * d;
-    for (var i: u32 = 0u; i < d; i = i + 1u) {
-        sp_out[out_base + i] = 0.0;
-    }
-    var sum_exp: f32 = 0.0;
-    for (var kk: u32 = 0u; kk < sp.keys; kk = kk + 1u) {
-        let k_base = ((f * sp.keys + kk) * sp.heads + h) * d;
-        let v_base = (f * sp.keys + kk) * 3u * sd + 2u * sd + h * d;
-        var dot: f32 = 0.0;
-        for (var i: u32 = 0u; i < d; i = i + 1u) {
-            dot = dot + sp_q_buf[q_base + i] * sp_k_buf[k_base + i];
+        workgroupBarrier();
+        var max_score = vec4<f32>(-1.0e30);
+        for (var j = 0u; j < keys; j++) {
+            max_score = max(max_score, spatial_scores[j]);
         }
-        let w = exp(dot * scale - max_s);
-        sum_exp = sum_exp + w;
-        for (var i: u32 = 0u; i < d; i = i + 1u) {
-            sp_out[out_base + i] = sp_out[out_base + i] + w * sp_qkv[v_base + i];
+        for (var i = lane; i < d; i += 64u) {
+            var sum_exp = vec4<f32>(0.0);
+            var value = vec4<f32>(0.0);
+            for (var j = 0u; j < keys; j++) {
+                let v = ((source_frame * keys + j) * 3u + 2u) * sd + h * d;
+                let w = exp(spatial_scores[j] - max_score);
+                sum_exp += w;
+                value += w * sp_qkv[v + i];
+            }
+            let v = value * (vec4<f32>(1.0) / sum_exp);
+            for (var j = 0u; j < count; j++) {
+                sp_out[q + j * sd + i] = v[j];
+            }
         }
-    }
-    let inv_sum = 1.0 / sum_exp;
-    for (var i: u32 = 0u; i < d; i = i + 1u) {
-        sp_out[out_base + i] = sp_out[out_base + i] * inv_sum;
+        workgroupBarrier();
     }
 }
 
-// ---------------------------------------------------------------------------
 // 7. Elementwise Activations & Residual Add (Strictly FP32)
 // ---------------------------------------------------------------------------
 
-struct ElemParams {
+struct MikiriElemParams {
     count: u32,
     inner_width: u32,
     _pad0: u32,
     _pad1: u32,
 };
 
-@group(0) @binding(0) var<uniform> elem_params: ElemParams;
+@group(0) @binding(0) var<uniform> elem_params: MikiriElemParams;
 @group(0) @binding(1) var<storage, read_write> elem_x: array<f32>;
 @group(0) @binding(2) var<storage, read> elem_y: array<f32>;
 
@@ -604,67 +706,76 @@ fn residual_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     elem_x[i] = elem_x[i] + elem_y[i];
 }
 
-// ---------------------------------------------------------------------------
 // 8. Policy Readout Masking & FP32 Softmax
 // ---------------------------------------------------------------------------
 
-struct SoftmaxParams {
+struct MikiriSoftmaxParams {
     frames: u32,
     actions: u32,
     tile_actions: u32,
     _pad: u32,
 };
 
-@group(0) @binding(0) var<uniform> sm_params: SoftmaxParams;
+@group(0) @binding(0) var<uniform> sm_params: MikiriSoftmaxParams;
 @group(0) @binding(1) var<storage, read> sm_tile_logits: array<f32>;    // [frames, tile_actions]
 @group(0) @binding(2) var<storage, read> sm_global_logits: array<f32>;  // [frames, global_actions]
 @group(0) @binding(3) var<storage, read> sm_legal_mask: array<u32>;     // [frames * actions] (0/1)
 @group(0) @binding(4) var<storage, read_write> sm_logits: array<f32>;   // [frames, actions]
 @group(0) @binding(5) var<storage, read_write> sm_probs: array<f32>;    // [frames, actions]
 
-@compute @workgroup_size(1, 1, 1)
-fn readout_mask_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let f = gid.x;
-    if (f >= sm_params.frames) {
-        return;
-    }
-    let a_cnt = sm_params.actions;
+var<workgroup> policy_values: array<f32, 684>;
+var<workgroup> policy_max: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn readout_mask_softmax(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let f = wg.x;
+    let count = sm_params.actions;
     let ta = sm_params.tile_actions;
-    let ga = a_cnt - ta;
-    let out_base = f * a_cnt;
-
-    var max_v: f32 = -1.0e30;
-    for (var a: u32 = 0u; a < a_cnt; a = a + 1u) {
-        var raw: f32 = 0.0;
-        if (a < ta) {
-            raw = sm_tile_logits[f * ta + a];
-        } else {
-            raw = sm_global_logits[f * ga + (a - ta)];
+    let base = f * count;
+    var mx = -1.0e30;
+    for (var a = lane; a < count; a += 64u) {
+        var x = -1.0e30;
+        if (sm_legal_mask[base + a] != 0u) {
+            if (a < ta) {
+                x = sm_tile_logits[f * ta + a];
+            } else {
+                x = sm_global_logits[f * (count - ta) + a - ta];
+            }
         }
-        let is_legal = sm_legal_mask[out_base + a] != 0u;
-        let masked = select(-1.0e30, raw, is_legal);
-        sm_logits[out_base + a] = masked;
-        max_v = max(max_v, masked);
+        sm_logits[base + a] = x;
+        policy_values[a] = x;
+        mx = max(mx, x);
     }
-
-    var sum_e: f32 = 0.0;
-    for (var a: u32 = 0u; a < a_cnt; a = a + 1u) {
-        let is_legal = sm_legal_mask[out_base + a] != 0u;
-        let e = select(0.0, exp(sm_logits[out_base + a] - max_v), is_legal);
-        sm_probs[out_base + a] = e;
-        sum_e = sum_e + e;
+    policy_max[lane] = mx;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride /= 2u) {
+        if (lane < stride) {
+            policy_max[lane] = max(policy_max[lane], policy_max[lane + stride]);
+        }
+        workgroupBarrier();
     }
-    let inv_s = select(0.0, 1.0 / sum_e, sum_e > 0.0);
-    for (var a: u32 = 0u; a < a_cnt; a = a + 1u) {
-        sm_probs[out_base + a] = sm_probs[out_base + a] * inv_s;
+    for (var a = lane; a < count; a += 64u) {
+        let w = exp(policy_values[a] - policy_max[0]);
+        policy_values[a] = select(0.0, w, sm_legal_mask[base + a] != 0u);
+    }
+    workgroupBarrier();
+    var sum = 0.0;
+    for (var a = 0u; a < count; a++) {
+        sum += policy_values[a];
+    }
+    let inv = select(0.0, 1.0 / sum, sum > 0.0);
+    for (var a = lane; a < count; a += 64u) {
+        sm_probs[base + a] = policy_values[a] * inv;
     }
 }
 
-// ---------------------------------------------------------------------------
 // 9. Outcome Decoder Tile Danger Gather & Softmax
 // ---------------------------------------------------------------------------
 
-struct TileDangerParams {
+struct MikiriTileDangerParams {
     frames: u32,
     tile_keys: u32,
     red_count: u32,
@@ -675,7 +786,7 @@ struct TileDangerParams {
     _pad2: u32,
 };
 
-@group(0) @binding(0) var<uniform> td_params: TileDangerParams;
+@group(0) @binding(0) var<uniform> td_params: MikiriTileDangerParams;
 // Raw tile danger head logits: [frames * tile_keys, 2 * opponents * danger_classes]
 @group(0) @binding(1) var<storage, read> td_raw: array<f32>;
 @group(0) @binding(2) var<storage, read> td_red_rows: array<u32>;
@@ -721,11 +832,10 @@ fn outcome_tile_danger_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 10. Key-Row Slice Extraction (Tile Rows [0..tile_keys) or Register [keys-1])
 // ---------------------------------------------------------------------------
 
-struct SliceParams {
+struct MikiriSliceParams {
     frames: u32,
     src_keys: u32,
     start_key: u32,
@@ -736,7 +846,7 @@ struct SliceParams {
     _pad2: u32,
 };
 
-@group(0) @binding(0) var<uniform> slice_params: SliceParams;
+@group(0) @binding(0) var<uniform> slice_params: MikiriSliceParams;
 @group(0) @binding(1) var<storage, read> slice_in: array<f32>;
 @group(0) @binding(2) var<storage, read_write> slice_out: array<f32>;
 
@@ -755,18 +865,17 @@ fn extract_key_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
     slice_out[idx] = slice_in[src_row * slice_params.width + col];
 }
 
-// ---------------------------------------------------------------------------
 // 11. Outcome Action-Ending Softmax ([frames, actions, ending_classes])
 // ---------------------------------------------------------------------------
 
-struct OutcomeActionParams {
+struct MikiriOutcomeActionParams {
     frames: u32,
     actions: u32,
     tile_actions: u32,
     ending_classes: u32,
 };
 
-@group(0) @binding(0) var<uniform> oa_params: OutcomeActionParams;
+@group(0) @binding(0) var<uniform> oa_params: MikiriOutcomeActionParams;
 @group(0) @binding(1) var<storage, read> oa_tile_logits: array<f32>;
 @group(0) @binding(2) var<storage, read> oa_global_logits: array<f32>;
 @group(0) @binding(3) var<storage, read> oa_legal_mask: array<u32>;
@@ -827,11 +936,10 @@ fn outcome_action_softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 12. Atomic Post-Attention Ring KV Commit (prevents wraparound clobber)
 // ---------------------------------------------------------------------------
 
-struct RingCommitParams {
+struct MikiriRingCommitParams {
     frames: u32,
     keys: u32,
     h_kv: u32,
@@ -842,7 +950,7 @@ struct RingCommitParams {
     _pad: u32,
 };
 
-@group(0) @binding(0) var<uniform> rc_params: RingCommitParams;
+@group(0) @binding(0) var<uniform> rc_params: MikiriRingCommitParams;
 @group(0) @binding(1) var<storage, read> rc_k_new: array<f32>;
 @group(0) @binding(2) var<storage, read> rc_v_new: array<f32>;
 @group(0) @binding(3) var<storage, read_write> rc_ring_kv: array<f32>;
@@ -875,11 +983,10 @@ fn temporal_ring_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
     rc_ring_kv[v_dst] = rc_v_new[src_idx];
 }
 
-// ---------------------------------------------------------------------------
 // 13. Outcome Decoder Query Prep (Optional Q-Norm + Temporal RoPE)
 // ---------------------------------------------------------------------------
 
-struct OutcomeQPrepParams {
+struct MikiriOutcomeQPrepParams {
     frames: u32,
     keys: u32,
     heads: u32,
@@ -889,49 +996,55 @@ struct OutcomeQPrepParams {
     use_rope: u32,
     rms_eps: f32,
     rope_base: f32,
-    _pad0: u32,
+    first_frame: u32,
     _pad1: u32,
     _pad2: u32,
 };
 
-@group(0) @binding(0) var<uniform> oqp: OutcomeQPrepParams;
+@group(0) @binding(0) var<uniform> oqp: MikiriOutcomeQPrepParams;
 @group(0) @binding(1) var<storage, read_write> oqp_q: array<f32>;
 @group(0) @binding(2) var<storage, read> oqp_q_norm: array<f32>;
 
-@compute @workgroup_size(64, 1, 1)
-fn outcome_q_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+@compute @workgroup_size(32, 1, 1)
+fn outcome_q_prep(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
     let total = oqp.frames * oqp.keys * oqp.heads;
-    if (idx >= total) {
-        return;
-    }
-    let row = idx / oqp.heads;
-    let f = row / oqp.keys;
-    let pos = oqp.base_pos + f;
     let d = oqp.head_dim;
     let half_d = d / 2u;
-    let base = idx * d;
-
-    if (oqp.use_q_norm != 0u) {
-        var sq: f32 = 0.0;
-        for (var i: u32 = 0u; i < d; i = i + 1u) {
-            let v = oqp_q[base + i];
-            sq = sq + v * v;
+    for (var idx = wg.x; idx < total; idx += grid.x) {
+        let base = idx * d;
+        var inv = 1.0;
+        if (oqp.use_q_norm != 0u) {
+            var sq = 0.0;
+            for (var i = 0u; i < d; i++) {
+                let v = oqp_q[base + i];
+                sq += v * v;
+            }
+            inv = inverseSqrt(sq / f32(d) + oqp.rms_eps);
+            storageBarrier();
         }
-        let inv_rms = inverseSqrt(sq / f32(d) + oqp.rms_eps);
-        for (var i: u32 = 0u; i < d; i = i + 1u) {
-            oqp_q[base + i] = oqp_q[base + i] * inv_rms * oqp_q_norm[i];
-        }
-    }
-    if (oqp.use_rope != 0u) {
-        for (var j: u32 = 0u; j < half_d; j = j + 1u) {
-            let x0 = oqp_q[base + j];
-            let x1 = oqp_q[base + half_d + j];
-            let angle = f32(pos) / pow(oqp.rope_base, f32(j) / f32(half_d));
-            let c = cos(angle);
-            let sn = sin(angle);
-            oqp_q[base + j] = x0 * c - x1 * sn;
-            oqp_q[base + half_d + j] = x1 * c + x0 * sn;
+        if (oqp.use_rope != 0u) {
+            let pos = oqp.base_pos + oqp.first_frame + idx / (oqp.heads * oqp.keys);
+            for (var j = lane; j < half_d; j += 32u) {
+                var x0 = oqp_q[base + j];
+                var x1 = oqp_q[base + half_d + j];
+                if (oqp.use_q_norm != 0u) {
+                    x0 = x0 * inv * oqp_q_norm[j];
+                    x1 = x1 * inv * oqp_q_norm[half_d + j];
+                }
+                let angle = f32(pos) / pow(oqp.rope_base, f32(j) / f32(half_d));
+                let c = cos(angle);
+                let sn = sin(angle);
+                oqp_q[base + j] = x0 * c - x1 * sn;
+                oqp_q[base + half_d + j] = x1 * c + x0 * sn;
+            }
+        } else if (oqp.use_q_norm != 0u) {
+            for (var i = lane; i < d; i += 32u) {
+                oqp_q[base + i] = oqp_q[base + i] * inv * oqp_q_norm[i];
+            }
         }
     }
 }

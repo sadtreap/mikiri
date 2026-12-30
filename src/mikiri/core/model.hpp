@@ -177,7 +177,8 @@ public:
 
 private:
     MikiriModel() = default;
-    void parse_and_validate();
+    static std::shared_ptr<const MikiriModel> load_storage(std::vector<uint8_t>&& storage, size_t offset);
+    void parse_and_validate(const uint8_t* data, size_t size);
 
     std::vector<uint8_t> storage_;
     Sha256::Digest identity_;

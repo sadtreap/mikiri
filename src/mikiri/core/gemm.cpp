@@ -3,527 +3,472 @@
 #include <algorithm>
 #include <stdexcept>
 
-#if defined(__AVX512F__)
-#include <immintrin.h>
-#elif defined(__AVX2__) && defined(__FMA__)
-#include <immintrin.h>
-#elif defined(__wasm_simd128__)
-#include <wasm_simd128.h>
-#elif defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
-
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(MIKIRI_ACCELERATE)
 #define MIKIRI_ACCELERATE 1
 #endif
 
 #if MIKIRI_ACCELERATE
+#include <arm_neon.h>
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <vector>
+#elif defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+#define MIKIRI_ORDERED_X86
+#include <immintrin.h>
+#elif defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
+#define MIKIRI_SIMD_GEMM
+#include "mikiri/core/x86.hpp"
+#elif defined(__wasm_simd128__)
+#define MIKIRI_SIMD_GEMM
+#include <wasm_simd128.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#define MIKIRI_ORDERED_X86
+#include <immintrin.h>
 #endif
 
 namespace mikiri {
 namespace {
 
-#if defined(__AVX512F__)
-inline float hsum_f32x16(__m512 v) {
-    return _mm512_reduce_add_ps(v);
+#if defined(MIKIRI_SIMD_GEMM)
+
+#if defined(__wasm_simd128__)
+using Vec = v128_t;
+using Output = v128_t;
+constexpr int lanes = 4;
+constexpr int tile_rows = 2;
+constexpr bool bias_first = false;
+
+inline Vec load_vec(const float* p) { return wasm_v128_load(p); }
+inline Vec load_vec(const uint16_t* p) {
+    const Vec zero = wasm_i32x4_splat(0);
+    const Vec bits = wasm_v128_load64_zero(p);
+    return wasm_i16x8_shuffle(zero, bits, 0, 8, 0, 9, 0, 10, 0, 11);
 }
-
-void gemm_nt_f32_f32_impl(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const float* B, const float* bias, float* C, bool add_to_c
-) {
-    int32_t m = 0;
-    for (; m + 4 <= M; m += 4) {
-        const float* a0 = A + static_cast<size_t>(m + 0) * K;
-        const float* a1 = A + static_cast<size_t>(m + 1) * K;
-        const float* a2 = A + static_cast<size_t>(m + 2) * K;
-        const float* a3 = A + static_cast<size_t>(m + 3) * K;
-        float* c0 = C + static_cast<size_t>(m + 0) * N;
-        float* c1 = C + static_cast<size_t>(m + 1) * N;
-        float* c2 = C + static_cast<size_t>(m + 2) * N;
-        float* c3 = C + static_cast<size_t>(m + 3) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const float* b = B + static_cast<size_t>(n) * K;
-            __m512 s0 = _mm512_setzero_ps();
-            __m512 s1 = _mm512_setzero_ps();
-            __m512 s2 = _mm512_setzero_ps();
-            __m512 s3 = _mm512_setzero_ps();
-            int32_t k = 0;
-            for (; k + 16 <= K; k += 16) {
-                __m512 bv = _mm512_loadu_ps(b + k);
-                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a0 + k), bv, s0);
-                s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a1 + k), bv, s1);
-                s2 = _mm512_fmadd_ps(_mm512_loadu_ps(a2 + k), bv, s2);
-                s3 = _mm512_fmadd_ps(_mm512_loadu_ps(a3 + k), bv, s3);
-            }
-            float r0 = hsum_f32x16(s0);
-            float r1 = hsum_f32x16(s1);
-            float r2 = hsum_f32x16(s2);
-            float r3 = hsum_f32x16(s3);
-            for (; k < K; ++k) {
-                float bv = b[k];
-                r0 += a0[k] * bv;
-                r1 += a1[k] * bv;
-                r2 += a2[k] * bv;
-                r3 += a3[k] * bv;
-            }
-            float bv_bias = bias ? bias[n] : 0.0f;
-            if (add_to_c) {
-                c0[n] += r0 + bv_bias;
-                c1[n] += r1 + bv_bias;
-                c2[n] += r2 + bv_bias;
-                c3[n] += r3 + bv_bias;
-            } else {
-                c0[n] = r0 + bv_bias;
-                c1[n] = r1 + bv_bias;
-                c2[n] = r2 + bv_bias;
-                c3[n] = r3 + bv_bias;
-            }
-        }
-    }
-    for (; m < M; ++m) {
-        const float* a0 = A + static_cast<size_t>(m) * K;
-        float* c0 = C + static_cast<size_t>(m) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const float* b = B + static_cast<size_t>(n) * K;
-            __m512 s0 = _mm512_setzero_ps();
-            int32_t k = 0;
-            for (; k + 16 <= K; k += 16) {
-                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a0 + k), _mm512_loadu_ps(b + k), s0);
-            }
-            float r0 = hsum_f32x16(s0);
-            for (; k < K; ++k) r0 += a0[k] * b[k];
-            float bv_bias = bias ? bias[n] : 0.0f;
-            c0[n] = add_to_c ? (c0[n] + r0 + bv_bias) : (r0 + bv_bias);
-        }
-    }
-}
-
-// Each register holds the same 16 partial sums as a single dot product.
-// Reuse each activation across Columns and each widened weight across Rows.
-template<int Rows, int Columns>
-inline void bf16_tile(
-    int32_t N, int32_t K, const float* A, const uint16_t* B,
-    const float* bias, float* C, bool add_to_c
-) {
-    __m512 sums[Rows][Columns] = {};
-    int32_t k = 0;
-    for (; k + 16 <= K; k += 16) {
-        __m512 x[Rows];
-        for (int i = 0; i < Rows; ++i) x[i] = _mm512_loadu_ps(A + static_cast<size_t>(i) * K + k);
-        for (int j = 0; j < Columns; ++j) {
-            const __m256i bits = _mm256_loadu_si256(
-                reinterpret_cast<const __m256i*>(B + static_cast<size_t>(j) * K + k));
-            const __m512 w = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(bits), 16));
-            for (int i = 0; i < Rows; ++i) sums[i][j] = _mm512_fmadd_ps(x[i], w, sums[i][j]);
-        }
-    }
-    // Unroll both reductions to keep the accumulators in registers on GCC.
-    float dots[Rows][Columns];
-#pragma GCC unroll 4
-    for (int i = 0; i < Rows; ++i) {
-#pragma GCC unroll 4
-        for (int j = 0; j < Columns; ++j) dots[i][j] = hsum_f32x16(sums[i][j]);
-    }
-    for (; k < K; ++k) {
-        for (int j = 0; j < Columns; ++j) {
-            const float w = bf16_to_f32(B[static_cast<size_t>(j) * K + k]);
-            for (int i = 0; i < Rows; ++i) dots[i][j] += A[static_cast<size_t>(i) * K + k] * w;
-        }
-    }
-    for (int i = 0; i < Rows; ++i) {
-        for (int j = 0; j < Columns; ++j) {
-            const float dot = dots[i][j];
-            const float offset = bias ? bias[j] : 0.0f;
-            float& out = C[static_cast<size_t>(i) * N + j];
-            // Preserve the order of residual and bias in the original four-row and tail kernels.
-            if (!add_to_c) out = dot + offset;
-            else if constexpr (Rows == 4) out += dot + offset;
-            else out = out + dot + offset;
-        }
-    }
-}
-
-template<int Rows>
-void bf16_rows(
-    int32_t N, int32_t K, const float* A, const uint16_t* B,
-    const float* bias, float* C, bool add_to_c
-) {
-    constexpr int columns = 4;
-    int32_t n = 0;
-    for (; n + columns <= N; n += columns) {
-        bf16_tile<Rows, columns>(N, K, A, B + static_cast<size_t>(n) * K, bias ? bias + n : nullptr, C + n, add_to_c);
-    }
-    for (; n < N; ++n) {
-        bf16_tile<Rows, 1>(N, K, A, B + static_cast<size_t>(n) * K, bias ? bias + n : nullptr, C + n, add_to_c);
-    }
-}
-
-inline __m512 bf16_dots_4x4(int32_t K, const float* A, const float* weights) {
-    __m512 sums[4][4] = {};
-    for (int32_t k = 0; k < K; k += 16) {
-        __m512 x[4];
-        for (int i = 0; i < 4; ++i) x[i] = _mm512_loadu_ps(A + static_cast<size_t>(i) * K + k);
-        for (int j = 0; j < 4; ++j) {
-            const __m512 w = _mm512_load_ps(weights + j * K + k);
-            for (int i = 0; i < 4; ++i) sums[i][j] = _mm512_fmadd_ps(x[i], w, sums[i][j]);
-        }
-    }
-
-    // Reduce all 16 dots in the same order as hsum_f32x16.
-    // Combine the 256-bit and 128-bit halves, leaving one row per 128-bit lane.
-    __m512 partial[4];
-    for (int j = 0; j < 4; ++j) {
-        __m512 pairs[2];
-        for (int i = 0; i < 2; ++i) {
-            const __m512 a = sums[2 * i][j];
-            const __m512 b = sums[2 * i + 1][j];
-            pairs[i] = _mm512_add_ps(_mm512_shuffle_f32x4(a, b, 0x44), _mm512_shuffle_f32x4(a, b, 0xee));
-        }
-        partial[j] = _mm512_add_ps(_mm512_shuffle_f32x4(pairs[0], pairs[1], 0x88),
-                                   _mm512_shuffle_f32x4(pairs[0], pairs[1], 0xdd));
-    }
-    // Finish each lane with the four columns in output order.
-    const __m512 lo = _mm512_add_ps(_mm512_shuffle_ps(partial[0], partial[1], 0x44),
-                                    _mm512_shuffle_ps(partial[0], partial[1], 0xee));
-    const __m512 hi = _mm512_add_ps(_mm512_shuffle_ps(partial[2], partial[3], 0x44),
-                                    _mm512_shuffle_ps(partial[2], partial[3], 0xee));
-    return _mm512_add_ps(_mm512_shuffle_ps(lo, hi, 0x88), _mm512_shuffle_ps(lo, hi, 0xdd));
-}
-
-// Limit the four widened weight rows to 16 KiB.
-constexpr int max_panel_k = 1024;
-
-void bf16_blocks(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
-) {
-    alignas(64) float weights[4 * max_panel_k];
-    for (int32_t mb = 0; mb < M;) {
-        const int32_t end = mb + std::min(128, M - mb);
-        for (int32_t n = 0; n < N; n += 4) {
-            const uint16_t* b = B + static_cast<size_t>(n) * K;
-            for (int32_t k = 0; k < 4 * K; k += 16) {
-                const __m256i bits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + k));
-                _mm512_store_ps(weights + k, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(bits), 16)));
-            }
-            const __m128 offset = bias ? _mm_loadu_ps(bias + n) : _mm_setzero_ps();
-            for (int32_t m = mb; m < end; m += 4) {
-                const __m512 dots = bf16_dots_4x4(K, A + static_cast<size_t>(m) * K, weights);
-                const __m128 rows[] = {
-                    _mm512_castps512_ps128(dots), _mm512_extractf32x4_ps(dots, 1),
-                    _mm512_extractf32x4_ps(dots, 2), _mm512_extractf32x4_ps(dots, 3)
-                };
-                for (int i = 0; i < 4; ++i) {
-                    float* out = C + static_cast<size_t>(m + i) * N + n;
-                    const __m128 v = _mm_add_ps(rows[i], offset);
-                    _mm_storeu_ps(out, add_to_c ? _mm_add_ps(_mm_loadu_ps(out), v) : v);
-                }
-            }
-        }
-        mb = end;
-    }
-}
-
-void gemm_nt_f32_bf16_impl(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
-) {
-    if (M >= 12 && N >= 4 && N % 4 == 0 && K > 0 && K <= max_panel_k && K % 16 == 0) {
-        const int32_t m = M - M % 4;
-        bf16_blocks(m, N, K, A, B, bias, C, add_to_c);
-        A += static_cast<size_t>(m) * K;
-        C += static_cast<size_t>(m) * N;
-        M -= m;
-    }
-    for (; M >= 4; M -= 4) {
-        bf16_rows<4>(N, K, A, B, bias, C, add_to_c);
-        A += 4 * static_cast<size_t>(K);
-        C += 4 * static_cast<size_t>(N);
-    }
-    switch (M) {
-        case 3: bf16_rows<3>(N, K, A, B, bias, C, add_to_c); break;
-        case 2: bf16_rows<2>(N, K, A, B, bias, C, add_to_c); break;
-        case 1: bf16_rows<1>(N, K, A, B, bias, C, add_to_c); break;
-    }
-}
-
-#elif defined(__AVX2__) && defined(__FMA__)
-inline float hsum_f32x8(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    __m128 shuf = _mm_movehdup_ps(s);
-    s = _mm_add_ps(s, shuf);
-    shuf = _mm_movehl_ps(shuf, s);
-    return _mm_cvtss_f32(_mm_add_ss(s, shuf));
-}
-
-void gemm_nt_f32_f32_impl(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const float* B, const float* bias, float* C, bool add_to_c
-) {
-    int32_t m = 0;
-    for (; m + 4 <= M; m += 4) {
-        const float* a0 = A + static_cast<size_t>(m + 0) * K;
-        const float* a1 = A + static_cast<size_t>(m + 1) * K;
-        const float* a2 = A + static_cast<size_t>(m + 2) * K;
-        const float* a3 = A + static_cast<size_t>(m + 3) * K;
-        float* c0 = C + static_cast<size_t>(m + 0) * N;
-        float* c1 = C + static_cast<size_t>(m + 1) * N;
-        float* c2 = C + static_cast<size_t>(m + 2) * N;
-        float* c3 = C + static_cast<size_t>(m + 3) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const float* b = B + static_cast<size_t>(n) * K;
-            __m256 s0 = _mm256_setzero_ps();
-            __m256 s1 = _mm256_setzero_ps();
-            __m256 s2 = _mm256_setzero_ps();
-            __m256 s3 = _mm256_setzero_ps();
-            int32_t k = 0;
-            for (; k + 8 <= K; k += 8) {
-                __m256 bv = _mm256_loadu_ps(b + k);
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), bv, s0);
-                s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + k), bv, s1);
-                s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a2 + k), bv, s2);
-                s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a3 + k), bv, s3);
-            }
-            float r0 = hsum_f32x8(s0);
-            float r1 = hsum_f32x8(s1);
-            float r2 = hsum_f32x8(s2);
-            float r3 = hsum_f32x8(s3);
-            for (; k < K; ++k) {
-                float bv = b[k];
-                r0 += a0[k] * bv;
-                r1 += a1[k] * bv;
-                r2 += a2[k] * bv;
-                r3 += a3[k] * bv;
-            }
-            float bv_bias = bias ? bias[n] : 0.0f;
-            if (add_to_c) {
-                c0[n] += r0 + bv_bias;
-                c1[n] += r1 + bv_bias;
-                c2[n] += r2 + bv_bias;
-                c3[n] += r3 + bv_bias;
-            } else {
-                c0[n] = r0 + bv_bias;
-                c1[n] = r1 + bv_bias;
-                c2[n] = r2 + bv_bias;
-                c3[n] = r3 + bv_bias;
-            }
-        }
-    }
-    for (; m < M; ++m) {
-        const float* a0 = A + static_cast<size_t>(m) * K;
-        float* c0 = C + static_cast<size_t>(m) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const float* b = B + static_cast<size_t>(n) * K;
-            __m256 s0 = _mm256_setzero_ps();
-            int32_t k = 0;
-            for (; k + 8 <= K; k += 8) {
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), _mm256_loadu_ps(b + k), s0);
-            }
-            float r0 = hsum_f32x8(s0);
-            for (; k < K; ++k) r0 += a0[k] * b[k];
-            float bv_bias = bias ? bias[n] : 0.0f;
-            c0[n] = add_to_c ? (c0[n] + r0 + bv_bias) : (r0 + bv_bias);
-        }
-    }
-}
-
-// Reuse each activation across four columns and each weight across three rows.
-inline void bf16_tile_3x4(
-    int32_t N, int32_t K, const float* A, const float* B, const float* bias, float* C, bool add_to_c
-) {
-    __m256 sums[3][4] = {};
-    for (int32_t k = 0; k < K; k += 8) {
-        __m256 x[3];
-        for (int i = 0; i < 3; ++i) x[i] = _mm256_loadu_ps(A + i * K + k);
-        for (int j = 0; j < 4; ++j) {
-            const __m256 w = _mm256_load_ps(B + j * K + k);
-            for (int i = 0; i < 3; ++i) sums[i][j] = _mm256_fmadd_ps(x[i], w, sums[i][j]);
-        }
-    }
-    // Reduce four dots together in the same order as hsum_f32x8.
-    const __m128 offset = bias ? _mm_loadu_ps(bias) : _mm_setzero_ps();
-    for (int i = 0; i < 3; ++i) {
-        __m128 parts[4];
-        for (int j = 0; j < 4; ++j) {
-            const __m256 x = sums[i][j];
-            parts[j] = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
-        }
-        const __m128 lo = _mm_hadd_ps(parts[0], parts[1]);
-        const __m128 hi = _mm_hadd_ps(parts[2], parts[3]);
-        const __m128 dots = _mm_add_ps(_mm_hadd_ps(lo, hi), offset);
-        float* out = C + static_cast<size_t>(i) * N;
-        _mm_storeu_ps(out, add_to_c ? _mm_add_ps(_mm_loadu_ps(out), dots) : dots);
-    }
-}
-
-// Limit the scratch buffer to 32 KiB and widen each panel once per block of rows.
-constexpr int panel_size = 8192;
-
-void bf16_blocks(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
-) {
-    alignas(32) float weights[panel_size];
-    const int columns = std::min(16, panel_size / K / 4 * 4);
-    for (int32_t mb = 0; mb < M;) {
-        const int end = mb + std::min(120, M - mb);
-        for (int32_t nb = 0; nb < N;) {
-            const int count = std::min(columns, N - nb);
-            const uint16_t* b = B + static_cast<size_t>(nb) * K;
-            for (int i = 0; i < count * K; i += 8) {
-                const __m128i bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
-                _mm256_store_ps(weights + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16)));
-            }
-            for (int32_t m = mb; m < end; m += 3) {
-                for (int j = 0; j < count; j += 4) {
-                    bf16_tile_3x4(N, K, A + static_cast<size_t>(m) * K, weights + j * K,
-                                  bias ? bias + nb + j : nullptr, C + static_cast<size_t>(m) * N + nb + j, add_to_c);
-                }
-            }
-            nb += count;
-        }
-        mb = end;
-    }
-}
-
-void gemm_nt_f32_bf16_impl(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
-) {
-    int32_t m = 0;
-    // Use a multiple of both tile heights to preserve the tail's residual and bias order.
-    if (M >= 12 && N >= 4 && N % 4 == 0 && K > 0 && K <= panel_size / 4 && K % 8 == 0) {
-        m = M - M % 12;
-        bf16_blocks(m, N, K, A, B, bias, C, add_to_c);
-    }
-    for (; m + 4 <= M; m += 4) {
-        const float* a0 = A + static_cast<size_t>(m + 0) * K;
-        const float* a1 = A + static_cast<size_t>(m + 1) * K;
-        const float* a2 = A + static_cast<size_t>(m + 2) * K;
-        const float* a3 = A + static_cast<size_t>(m + 3) * K;
-        float* c0 = C + static_cast<size_t>(m + 0) * N;
-        float* c1 = C + static_cast<size_t>(m + 1) * N;
-        float* c2 = C + static_cast<size_t>(m + 2) * N;
-        float* c3 = C + static_cast<size_t>(m + 3) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const uint16_t* b = B + static_cast<size_t>(n) * K;
-            __m256 s0 = _mm256_setzero_ps();
-            __m256 s1 = _mm256_setzero_ps();
-            __m256 s2 = _mm256_setzero_ps();
-            __m256 s3 = _mm256_setzero_ps();
-            int32_t k = 0;
-            for (; k + 8 <= K; k += 8) {
-                __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + k));
-                __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16));
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), bv, s0);
-                s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + k), bv, s1);
-                s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a2 + k), bv, s2);
-                s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a3 + k), bv, s3);
-            }
-            float r0 = hsum_f32x8(s0);
-            float r1 = hsum_f32x8(s1);
-            float r2 = hsum_f32x8(s2);
-            float r3 = hsum_f32x8(s3);
-            for (; k < K; ++k) {
-                float bv = bf16_to_f32(b[k]);
-                r0 += a0[k] * bv;
-                r1 += a1[k] * bv;
-                r2 += a2[k] * bv;
-                r3 += a3[k] * bv;
-            }
-            float bv_bias = bias ? bias[n] : 0.0f;
-            if (add_to_c) {
-                c0[n] += r0 + bv_bias;
-                c1[n] += r1 + bv_bias;
-                c2[n] += r2 + bv_bias;
-                c3[n] += r3 + bv_bias;
-            } else {
-                c0[n] = r0 + bv_bias;
-                c1[n] = r1 + bv_bias;
-                c2[n] = r2 + bv_bias;
-                c3[n] = r3 + bv_bias;
-            }
-        }
-    }
-    for (; m < M; ++m) {
-        const float* a0 = A + static_cast<size_t>(m) * K;
-        float* c0 = C + static_cast<size_t>(m) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const uint16_t* b = B + static_cast<size_t>(n) * K;
-            __m256 s0 = _mm256_setzero_ps();
-            int32_t k = 0;
-            for (; k + 8 <= K; k += 8) {
-                __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + k));
-                __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16));
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), bv, s0);
-            }
-            float r0 = hsum_f32x8(s0);
-            for (; k < K; ++k) r0 += a0[k] * bf16_to_f32(b[k]);
-            float bv_bias = bias ? bias[n] : 0.0f;
-            c0[n] = add_to_c ? (c0[n] + r0 + bv_bias) : (r0 + bv_bias);
-        }
-    }
-}
-
-#elif defined(__wasm_simd128__)
-inline float hsum_f32x4(v128_t v) {
+inline void store_vec(float* p, Vec v) { wasm_v128_store(p, v); }
+inline Vec madd(Vec x, Vec y, Vec sum) { return wasm_f32x4_add(sum, wasm_f32x4_mul(x, y)); }
+inline float reduce(Vec v) {
     return wasm_f32x4_extract_lane(v, 0) + wasm_f32x4_extract_lane(v, 1) +
            wasm_f32x4_extract_lane(v, 2) + wasm_f32x4_extract_lane(v, 3);
 }
+inline Vec reduce_four(const Vec* s) {
+    const Vec a = wasm_i32x4_shuffle(s[0], s[1], 0, 4, 1, 5);
+    const Vec b = wasm_i32x4_shuffle(s[2], s[3], 0, 4, 1, 5);
+    const Vec c = wasm_i32x4_shuffle(s[0], s[1], 2, 6, 3, 7);
+    const Vec d = wasm_i32x4_shuffle(s[2], s[3], 2, 6, 3, 7);
+    Vec result = wasm_f32x4_add(wasm_i32x4_shuffle(a, b, 0, 1, 4, 5),
+                                 wasm_i32x4_shuffle(a, b, 2, 3, 6, 7));
+    result = wasm_f32x4_add(result, wasm_i32x4_shuffle(c, d, 0, 1, 4, 5));
+    return wasm_f32x4_add(result, wasm_i32x4_shuffle(c, d, 2, 3, 6, 7));
+}
+inline Output offset_vec(const float* bias) {
+    return bias ? load_vec(bias) : wasm_f32x4_splat(0.0f);
+}
+inline void store_output(float* p, Output v) { wasm_v128_store(p, v); }
+inline void write_four(float* dst, Vec dots, Vec bias, bool add, bool) {
+    if (add) dots = wasm_f32x4_add(load_vec(dst), dots);
+    store_vec(dst, wasm_f32x4_add(dots, bias));
+}
 
-void gemm_nt_f32_f32_impl(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const float* B, const float* bias, float* C, bool add_to_c
-) {
-    for (int32_t m = 0; m < M; ++m) {
-        const float* a0 = A + static_cast<size_t>(m) * K;
-        float* c0 = C + static_cast<size_t>(m) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const float* b = B + static_cast<size_t>(n) * K;
-            v128_t s = wasm_f32x4_splat(0.0f);
-            int32_t k = 0;
-            for (; k + 4 <= K; k += 4) {
-                s = wasm_f32x4_add(s, wasm_f32x4_mul(wasm_v128_load(a0 + k), wasm_v128_load(b + k)));
-            }
-            float r = hsum_f32x4(s);
-            for (; k < K; ++k) r += a0[k] * b[k];
-            float bv_bias = bias ? bias[n] : 0.0f;
-            c0[n] = add_to_c ? (c0[n] + r + bv_bias) : (r + bv_bias);
+#else
+constexpr bool bias_first = true;
+#if defined(__AVX512F__)
+using Vec = __m512;
+constexpr int lanes = 16;
+constexpr int tile_rows = 4;
+
+inline Vec load_vec(const float* p) { return _mm512_loadu_ps(p); }
+inline Vec load_vec(const uint16_t* p) {
+    const __m256i bits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(bits), 16));
+}
+inline void store_vec(float* p, Vec v) { _mm512_store_ps(p, v); }
+inline Vec madd(Vec x, Vec y, Vec sum) { return _mm512_fmadd_ps(x, y, sum); }
+inline float reduce(Vec v) { return _mm512_reduce_add_ps(v); }
+
+inline __m128 reduce_four(const Vec* sums) {
+    __m256 halves[4];
+    for (int i = 0; i < 4; ++i) {
+        const Vec x = sums[i];
+        halves[i] = _mm256_add_ps(_mm512_castps512_ps256(x),
+                                   _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x), 1)));
+    }
+    __m128 q[4];
+    for (int i = 0; i < 4; ++i) {
+        q[i] = _mm_add_ps(_mm256_castps256_ps128(halves[i]), _mm256_extractf128_ps(halves[i], 1));
+    }
+    const __m128 lo = _mm_add_ps(_mm_shuffle_ps(q[0], q[1], 0x44), _mm_shuffle_ps(q[0], q[1], 0xee));
+    const __m128 hi = _mm_add_ps(_mm_shuffle_ps(q[2], q[3], 0x44), _mm_shuffle_ps(q[2], q[3], 0xee));
+    return _mm_add_ps(_mm_shuffle_ps(lo, hi, 0x88), _mm_shuffle_ps(lo, hi, 0xdd));
+}
+#else
+using Vec = __m256;
+constexpr int lanes = 8;
+constexpr int tile_rows = 3;
+
+inline Vec load_vec(const float* p) { return _mm256_loadu_ps(p); }
+inline Vec load_vec(const uint16_t* p) {
+    const __m128i bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+}
+inline void store_vec(float* p, Vec v) { _mm256_store_ps(p, v); }
+inline Vec madd(Vec x, Vec y, Vec sum) { return _mm256_fmadd_ps(x, y, sum); }
+inline __m128 fold(Vec v) {
+    return _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+}
+inline float reduce(Vec v) {
+    __m128 s = fold(v);
+    s = _mm_add_ps(s, _mm_movehdup_ps(s));
+    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehl_ps(s, s)));
+}
+inline __m128 reduce_four(const Vec* sums) {
+    const __m128 lo = _mm_hadd_ps(fold(sums[0]), fold(sums[1]));
+    const __m128 hi = _mm_hadd_ps(fold(sums[2]), fold(sums[3]));
+    return _mm_hadd_ps(lo, hi);
+}
+#endif
+
+using Output = __m128;
+inline Output offset_vec(const float* bias) { return bias ? _mm_loadu_ps(bias) : _mm_setzero_ps(); }
+inline void store_output(float* p, Output v) { _mm_storeu_ps(p, v); }
+
+inline void write_four(float* dst, __m128 dots, __m128 bias, bool add, bool tail) {
+    if (!add) _mm_storeu_ps(dst, _mm_add_ps(dots, bias));
+    else if (tail) _mm_storeu_ps(dst, _mm_add_ps(_mm_add_ps(_mm_loadu_ps(dst), dots), bias));
+    else _mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), _mm_add_ps(dots, bias)));
+}
+
+#endif
+
+inline float scalar(float w) { return w; }
+inline float scalar(uint16_t w) { return bf16_to_f32(w); }
+
+template<class W>
+constexpr int k_step =
+#if defined(__wasm_simd128__)
+    sizeof(W) == 2 ? 8 :
+#endif
+    lanes;
+
+template<int Rows, int Step, class W>
+inline void tile(int N, int K, const float* a, const W* b, const float* bias, float* c, bool add, int full) {
+    Vec sums[Rows][4] = {};
+    int depth = K;
+    if constexpr (Step != 0) depth -= depth % Step;
+    for (int k = 0; k < depth; k += lanes) {
+        Vec x[Rows];
+        for (int i = 0; i < Rows; ++i) x[i] = load_vec(a + static_cast<size_t>(i) * K + k);
+        for (int j = 0; j < 4; ++j) {
+            const Vec w = load_vec(b + static_cast<size_t>(j) * K + k);
+            for (int i = 0; i < Rows; ++i) sums[i][j] = madd(x[i], w, sums[i][j]);
+        }
+    }
+    const Output offset = offset_vec(bias);
+#if defined(__GNUC__)
+#pragma GCC unroll 4
+#endif
+    for (int i = 0; i < Rows; ++i) {
+        float* dst = c + static_cast<size_t>(i) * N;
+        const Output dot = reduce_four(sums[i]);
+        if constexpr (Step != 0) store_output(dst, dot);
+        else write_four(dst, dot, offset, add, i >= full);
+    }
+}
+
+#if defined(__AVX2__) && !defined(__AVX512F__)
+template<class W>
+inline void prefetch_strip(const W*& next, int& remaining) {
+    constexpr int line = 64 / sizeof(W);
+    constexpr int burst = 8 * line;
+    if (remaining < burst) return;
+    for (int i = 0; i < burst; i += line) {
+        _mm_prefetch(reinterpret_cast<const char*>(next + i), _MM_HINT_T0);
+    }
+    next += burst;
+    remaining -= burst;
+}
+#endif
+
+template<int Step, class W, class Source = W>
+void panel(int M, int N, int K, const float* A, const W* B, const float* bias, float* C,
+           bool add, int columns, int full, [[maybe_unused]] const Source* next = nullptr,
+           [[maybe_unused]] int remaining = 0) {
+    int m = 0;
+    for (; m <= M - tile_rows; m += tile_rows) {
+#if defined(__AVX2__) && !defined(__AVX512F__)
+        if constexpr (Step == 0 && sizeof(W) == 4) prefetch_strip(next, remaining);
+#endif
+        for (int j = 0; j < columns; j += 4) {
+            tile<tile_rows, Step>(N, K, A + static_cast<size_t>(m) * K, B + static_cast<size_t>(j) * K,
+                                  bias ? bias + j : nullptr, C + static_cast<size_t>(m) * N + j, add, full - m);
+        }
+    }
+    if (m == M) return;
+    for (int j = 0; j < columns; j += 4) {
+        const float* a = A + static_cast<size_t>(m) * K;
+        const W* b = B + static_cast<size_t>(j) * K;
+        const float* offset = bias ? bias + j : nullptr;
+        float* c = C + static_cast<size_t>(m) * N + j;
+        switch (M - m) {
+            case 3: tile<3, Step>(N, K, a, b, offset, c, add, full - m); break;
+            case 2: tile<2, Step>(N, K, a, b, offset, c, add, full - m); break;
+            case 1: tile<1, Step>(N, K, a, b, offset, c, add, full - m); break;
         }
     }
 }
 
-void gemm_nt_f32_bf16_impl(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
-) {
-    for (int32_t m = 0; m < M; ++m) {
-        const float* a0 = A + static_cast<size_t>(m) * K;
-        float* c0 = C + static_cast<size_t>(m) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const uint16_t* b = B + static_cast<size_t>(n) * K;
-            v128_t s = wasm_f32x4_splat(0.0f);
-            int32_t k = 0;
-            for (; k + 8 <= K; k += 8) {
-                v128_t u16 = wasm_v128_load(b + k);
-                v128_t lo = wasm_i32x4_shl(wasm_u32x4_extend_low_u16x8(u16), 16);
-                v128_t hi = wasm_i32x4_shl(wasm_u32x4_extend_high_u16x8(u16), 16);
-                s = wasm_f32x4_add(s, wasm_f32x4_mul(wasm_v128_load(a0 + k), lo));
-                s = wasm_f32x4_add(s, wasm_f32x4_mul(wasm_v128_load(a0 + k + 4), hi));
+constexpr int prefix_cols = 16;
+
+template<int Rows, bool Finish = false, class W>
+void narrow(int N, int K, int begin, const float* A, const W* B, const float* bias, float* C, bool add,
+            const float* prefix = nullptr, int count = 0) {
+    for (int n = begin; n < (Finish ? count : N); ++n) {
+        const W* b = B + static_cast<size_t>(n) * K;
+        Vec sums[Rows] = {};
+        int k = 0;
+        const int end = k_step<W> == lanes ? K : K - K % k_step<W>;
+        for (; k <= end - lanes; k += lanes) {
+            if constexpr (!Finish) {
+                const Vec w = load_vec(b + k);
+                for (int i = 0; i < Rows; ++i) {
+                    const Vec x = load_vec(A + static_cast<size_t>(i) * K + k);
+                    sums[i] = madd(x, w, sums[i]);
+                }
             }
-            float r = hsum_f32x4(s);
-            for (; k < K; ++k) r += a0[k] * bf16_to_f32(b[k]);
-            float bv_bias = bias ? bias[n] : 0.0f;
-            c0[n] = add_to_c ? (c0[n] + r + bv_bias) : (r + bv_bias);
+        }
+        float dots[Rows];
+        for (int i = 0; i < Rows; ++i) dots[i] = Finish ? prefix[prefix_cols * i + n] : reduce(sums[i]);
+        for (; k < K; ++k) {
+            const float w = scalar(b[k]);
+            for (int i = 0; i < Rows; ++i) dots[i] += A[static_cast<size_t>(i) * K + k] * w;
+        }
+        for (int i = 0; i < Rows; ++i) {
+            float& out = C[static_cast<size_t>(i) * N + n];
+            const float offset = bias ? bias[n] : 0.0f;
+            if (!add) out = dots[i] + offset;
+            else if constexpr (Rows == 4 && bias_first) out += dots[i] + offset;
+            else out = out + dots[i] + offset;
         }
     }
 }
+
+template<bool Partial, class W>
+void blocks(int M, int N, int K, const float* A, const W* B, const float* bias, float* C, bool add, int cols) {
+    constexpr int max_panel = 8192;
+    constexpr int block_rows = Partial ? 48 : 120;
+    alignas(64) float weights[max_panel];
+    alignas(64) float prefix[Partial ? block_rows * prefix_cols : 1];
+    const int panel_cols = K <= max_panel / prefix_cols && (Partial || M >= 60) ? prefix_cols
+                         : K <= max_panel / 8 ? 8 : 4;
+
+    for (int mb = 0; mb < M;) {
+        const int rows = std::min(M - mb, block_rows);
+        const float* a = A + static_cast<size_t>(mb) * K;
+        const int full = M - M % 4 - mb;
+        for (int n = 0; n < cols; n += panel_cols) {
+            const int count = std::min(cols - n, panel_cols);
+            const W* b = B + static_cast<size_t>(n) * K;
+            float* c = C + static_cast<size_t>(mb) * N + n;
+            const float* offset = bias ? bias + n : nullptr;
+            const auto project = [&](const auto* w) {
+                if constexpr (!Partial) {
+                    const int following = K <= max_panel / 4 ? std::min(cols - n - count, panel_cols) : 0;
+                    const W* next = following ? b + count * K : nullptr;
+                    panel<0>(rows, N, K, a, w, offset, c, add, count, full, next, following * K);
+                } else {
+                    panel<k_step<W>>(rows, prefix_cols, K, a, w, nullptr, prefix, false, count, rows);
+                    int m = 0;
+                    for (; m <= rows - 4; m += 4) {
+                        narrow<4, true>(N, K, 0, a + static_cast<size_t>(m) * K, b, offset,
+                                        c + static_cast<size_t>(m) * N, add, prefix + m * prefix_cols, count);
+                    }
+                    for (; m < rows; ++m) {
+                        narrow<1, true>(N, K, 0, a + static_cast<size_t>(m) * K, b, offset,
+                                        c + static_cast<size_t>(m) * N, add, prefix + m * prefix_cols, count);
+                    }
+                }
+            };
+            if constexpr (sizeof(W) == 2) {
+                if (K <= max_panel / 4 && rows >= 6) {
+                    int i = 0;
+                    for (; i <= count * K - lanes; i += lanes) store_vec(weights + i, load_vec(b + i));
+                    if constexpr (Partial) {
+                        for (; i < count * K; ++i) weights[i] = scalar(b[i]);
+                    }
+                    project(weights);
+                    continue;
+                }
+            }
+            project(b);
+        }
+        mb += rows;
+    }
+}
+
+template<class W>
+void simd_gemm(int M, int N, int K, const float* A, const W* B, const float* bias, float* C, bool add) {
+    const bool partial = K % k_step<W> != 0;
+    const int cols = K > 0 && (!partial || K >= 48) ? N - N % 4 : 0;
+    if (cols) {
+        if (partial) blocks<true>(M, N, K, A, B, bias, C, add, cols);
+        else blocks<false>(M, N, K, A, B, bias, C, add, cols);
+    }
+    if (cols == N) return;
+    int m = 0;
+    for (; m <= M - 4; m += 4) {
+        narrow<4>(N, K, cols, A + static_cast<size_t>(m) * K, B, bias, C + static_cast<size_t>(m) * N, add);
+    }
+    for (; m < M; ++m) {
+        narrow<1>(N, K, cols, A + static_cast<size_t>(m) * K, B, bias, C + static_cast<size_t>(m) * N, add);
+    }
+}
+
+#if defined(__AVX2__) && !defined(__AVX512F__)
+namespace sparse {
+constexpr int columns = 16;
+constexpr int row_block = 96;
+
+inline void transpose_weights(const float* b, int k, float* tile) {
+    for (int n = 0; n < columns; n += 8) {
+        for (int d = 0; d < k; d += 8) {
+            __m256 block[8], pairs[8];
+            for (int i = 0; i < 8; i += 2) {
+                const auto x = _mm256_loadu_ps(b + (n + i) * k + d);
+                const auto y = _mm256_loadu_ps(b + (n + i + 1) * k + d);
+                block[i] = _mm256_unpacklo_ps(x, y);
+                block[i + 1] = _mm256_unpackhi_ps(x, y);
+            }
+            for (int i = 0; i < 8; i += 4) {
+                pairs[i] = _mm256_shuffle_ps(block[i], block[i + 2], 0x44);
+                pairs[i + 1] = _mm256_shuffle_ps(block[i], block[i + 2], 0xee);
+                pairs[i + 2] = _mm256_shuffle_ps(block[i + 1], block[i + 3], 0x44);
+                pairs[i + 3] = _mm256_shuffle_ps(block[i + 1], block[i + 3], 0xee);
+            }
+            for (int i = 0; i < 4; ++i) {
+                auto* dst = tile + (d + i) * columns + n;
+                _mm256_store_ps(dst, _mm256_permute2f128_ps(pairs[i], pairs[i + 4], 0x20));
+                _mm256_store_ps(dst + 4 * columns, _mm256_permute2f128_ps(pairs[i], pairs[i + 4], 0x31));
+            }
+        }
+    }
+}
+
+inline void transpose_weights(const uint16_t* b, int k, uint16_t* tile) {
+    for (int d = 0; d < k; d += 8) {
+        __m256i pairs[2][4];
+        for (int half = 0; half < 2; ++half) {
+            const auto* src = b + half * 8 * k + d;
+            __m256i block[4];
+            for (int i = 0; i < 4; ++i) {
+                const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * k));
+                const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + (i + 4) * k));
+                block[i] = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+            }
+            detail::transpose_bf16_pairs(block, pairs[half]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            auto* dst = reinterpret_cast<__m256i*>(tile + (d + 2 * i) * columns);
+            _mm256_store_si256(dst, _mm256_unpacklo_epi64(pairs[0][i], pairs[1][i]));
+            _mm256_store_si256(dst + 1, _mm256_unpackhi_epi64(pairs[0][i], pairs[1][i]));
+        }
+    }
+}
+
+template<class W>
+inline void project(const float* entries, const int* offsets, const W* w, int height, int stride, float* dst) {
+    alignas(64) __m256 partial[8][3][2];
+    for (int lane = 0; lane < 8; ++lane) {
+        __m256 sum[3][2] = {};
+#if defined(__GNUC__)
+#pragma GCC unroll 2
+#endif
+        for (int t = offsets[lane]; t < offsets[lane + 1]; ++t) {
+            const float* item = entries + 4 * t;
+            int offset;
+            std::memcpy(&offset, item, sizeof(offset));
+            __m256 w0, w1;
+            if constexpr (sizeof(W) == 4) {
+                w0 = _mm256_load_ps(w + offset);
+                w1 = _mm256_load_ps(w + offset + 8);
+            } else {
+                const auto weights = _mm256_load_si256(reinterpret_cast<const __m256i*>(w + offset));
+                w0 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(_mm256_setzero_si256(), weights));
+                w1 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(_mm256_setzero_si256(), weights));
+            }
+            for (int i = 0; i < 3; ++i) {
+                const auto a = _mm256_broadcast_ss(item + 1 + i);
+                sum[i][0] = _mm256_fmadd_ps(a, w0, sum[i][0]);
+                sum[i][1] = _mm256_fmadd_ps(a, w1, sum[i][1]);
+            }
+        }
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 2; ++j) partial[lane][i][j] = sum[i][j];
+    }
+    for (int i = 0; i < height; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            auto fold = [&](int l) { return _mm256_add_ps(partial[l][i][j], partial[l + 4][i][j]); };
+            auto sum = _mm256_add_ps(_mm256_add_ps(fold(0), fold(1)), _mm256_add_ps(fold(2), fold(3)));
+            float* out = dst + i * stride + j * 8;
+            sum = _mm256_add_ps(sum, _mm256_setzero_ps());
+            _mm256_storeu_ps(out, _mm256_add_ps(_mm256_loadu_ps(out), sum));
+        }
+    }
+}
+
+template<class W>
+int run(int M, int N, int K, const float* A, const W* B, float* C, float* entries) {
+    constexpr int max_depth = 32768 / columns / sizeof(W);
+    if (K > max_depth || K < 128 || N < 64 || K % 8 || N % columns) return 0;
+    static_assert(sizeof(int) == sizeof(float));
+    alignas(64) W weights[max_depth * columns];
+    int offsets[row_block / 3 * 8 + 1];
+    const size_t budget = static_cast<size_t>(M) * N / 4;
+    int m = 0;
+    while (M - m >= 12) {
+        const int rows = std::min(M - m, row_block);
+        int count = 0;
+        for (int r = 0; r < rows; r += 3) {
+            const float* a = A + static_cast<size_t>(m + r) * K;
+            const float* b = r + 1 < rows ? a + K : a;
+            const float* c = r + 2 < rows ? b + K : b;
+            if (static_cast<size_t>(count + K) > budget) return m;
+            for (int lane = 0; lane < 8; ++lane) {
+                offsets[(r / 3) * 8 + lane] = count;
+                for (int d = lane; d < K; d += 8) {
+                    float* item = entries + 4 * count;
+                    int offset = d * columns;
+                    std::memcpy(item, &offset, sizeof(offset));
+                    item[1] = a[d];
+                    item[2] = b[d];
+                    item[3] = c[d];
+                    uint32_t ai, bi, ci;
+                    std::memcpy(&ai, a + d, 4);
+                    std::memcpy(&bi, b + d, 4);
+                    std::memcpy(&ci, c + d, 4);
+                    count += (ai | bi | ci) != 0;
+                }
+            }
+            if (r >= 3 && count * 5 > 3 * (r / 3 + 1) * K) return m;
+        }
+        offsets[((rows + 2) / 3) * 8] = count;
+        for (int n = 0; n < N; n += columns) {
+            const W* strip = B + static_cast<size_t>(n) * K;
+            transpose_weights(strip, K, weights);
+            const W* next = strip + columns * K;
+            int remaining = n + columns < N ? columns * K : 0;
+            for (int r = 0; r < rows; r += 3) {
+                prefetch_strip(next, remaining);
+                project(entries, offsets + r / 3 * 8, weights, std::min(3, rows - r), N,
+                        C + static_cast<size_t>(m + r) * N + n);
+            }
+        }
+        m += rows;
+    }
+    return m;
+}
+}
+#endif
 
 #elif defined(__aarch64__) && defined(__ARM_NEON)
 // AArch64 (Apple Silicon and others). The same Rows x Columns register tile as the AVX-512 kernels: each
@@ -675,105 +620,148 @@ void gemm_nt_f32_bf16_impl(
 #endif
 
 #else
-void gemm_nt_f32_f32_impl(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const float* B, const float* bias, float* C, bool add_to_c
-) {
-    int32_t m = 0;
-    for (; m + 4 <= M; m += 4) {
-        const float* a0 = A + static_cast<size_t>(m + 0) * K;
-        const float* a1 = A + static_cast<size_t>(m + 1) * K;
-        const float* a2 = A + static_cast<size_t>(m + 2) * K;
-        const float* a3 = A + static_cast<size_t>(m + 3) * K;
-        float* c0 = C + static_cast<size_t>(m + 0) * N;
-        float* c1 = C + static_cast<size_t>(m + 1) * N;
-        float* c2 = C + static_cast<size_t>(m + 2) * N;
-        float* c3 = C + static_cast<size_t>(m + 3) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const float* b = B + static_cast<size_t>(n) * K;
-            float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
-            for (int32_t k = 0; k < K; ++k) {
-                float bv = b[k];
-                r0 += a0[k] * bv;
-                r1 += a1[k] * bv;
-                r2 += a2[k] * bv;
-                r3 += a3[k] * bv;
-            }
-            float bv_bias = bias ? bias[n] : 0.0f;
-            if (add_to_c) {
-                c0[n] += r0 + bv_bias;
-                c1[n] += r1 + bv_bias;
-                c2[n] += r2 + bv_bias;
-                c3[n] += r3 + bv_bias;
-            } else {
-                c0[n] = r0 + bv_bias;
-                c1[n] = r1 + bv_bias;
-                c2[n] = r2 + bv_bias;
-                c3[n] = r3 + bv_bias;
-            }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fp_contract(off)
+#endif
+inline float scalar(float w) { return w; }
+inline float scalar(uint16_t w) { return bf16_to_f32(w); }
+
+#if defined(MIKIRI_ORDERED_X86)
+#if defined(__AVX512F__)
+using Vec = __m512;
+inline Vec splat(float x) { return _mm512_set1_ps(x); }
+inline Vec load_vec(const float* p) { return _mm512_load_ps(p); }
+inline void store_vec(float* p, Vec x) { _mm512_store_ps(p, x); }
+inline Vec madd(Vec x, Vec y, Vec z) { return _mm512_add_ps(z, _mm512_mul_ps(x, y)); }
+#elif defined(__AVX2__)
+using Vec = __m256;
+inline Vec splat(float x) { return _mm256_set1_ps(x); }
+inline Vec load_vec(const float* p) { return _mm256_load_ps(p); }
+inline void store_vec(float* p, Vec x) { _mm256_store_ps(p, x); }
+inline Vec madd(Vec x, Vec y, Vec z) { return _mm256_add_ps(z, _mm256_mul_ps(x, y)); }
+#else
+using Vec = __m128;
+inline Vec splat(float x) { return _mm_set1_ps(x); }
+inline Vec load_vec(const float* p) { return _mm_load_ps(p); }
+inline void store_vec(float* p, Vec x) { _mm_store_ps(p, x); }
+inline Vec madd(Vec x, Vec y, Vec z) { return _mm_add_ps(z, _mm_mul_ps(x, y)); }
+#endif
+constexpr int lanes = sizeof(Vec) / sizeof(float);
+constexpr int width = lanes * 2;
+using PanelRow = float[width];
+
+inline __m128 load_four(const float* p) { return _mm_loadu_ps(p); }
+inline __m128 load_four(const uint16_t* p) {
+    const __m128i bits = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    return _mm_castsi128_ps(_mm_unpacklo_epi16(_mm_setzero_si128(), bits));
+}
+
+template<int Rows>
+inline void accumulate(const float* a, int K, const PanelRow* w, int len, PanelRow* results) {
+    Vec lo[Rows], hi[Rows];
+    for (int i = 0; i < Rows; ++i) {
+        lo[i] = load_vec(results[i]);
+        hi[i] = load_vec(results[i] + lanes);
+    }
+    for (int k = 0; k < len; ++k) {
+        const Vec w0 = load_vec(w[k]);
+        const Vec w1 = load_vec(w[k] + lanes);
+        for (int i = 0; i < Rows; ++i) {
+            const Vec x = splat(a[static_cast<size_t>(i) * K + k]);
+            lo[i] = madd(x, w0, lo[i]);
+            hi[i] = madd(x, w1, hi[i]);
         }
     }
-    for (; m < M; ++m) {
-        const float* a0 = A + static_cast<size_t>(m) * K;
-        float* c0 = C + static_cast<size_t>(m) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const float* b = B + static_cast<size_t>(n) * K;
-            float r0 = 0.0f;
-            for (int32_t k = 0; k < K; ++k) r0 += a0[k] * b[k];
-            float bv_bias = bias ? bias[n] : 0.0f;
-            c0[n] = add_to_c ? (c0[n] + r0 + bv_bias) : (r0 + bv_bias);
+    for (int i = 0; i < Rows; ++i) {
+        store_vec(results[i], lo[i]);
+        store_vec(results[i] + lanes, hi[i]);
+    }
+}
+#endif
+
+template<class W>
+void ordered_gemm(int M, int N, int K, const float* A, const W* B, const float* bias,
+                  float* C, bool add) {
+    const int full = M - M % 4;
+    int n = 0;
+#if defined(MIKIRI_ORDERED_X86)
+    constexpr int block = 4096 / width;
+    alignas(64) PanelRow weights[block];
+    for (; n <= N - width; n += width) {
+        for (int m = 0; m < M;) {
+            constexpr int height = 60;
+            alignas(64) PanelRow sums[height] = {};
+            const int count = std::min(height, M - m);
+            for (int k = 0; k < K;) {
+                const int len = std::min(block, K - k);
+                for (int j = 0; j < width; j += 4) {
+                    const W* src = B + static_cast<size_t>(n + j) * K + k;
+                    int i = 0;
+                    for (; i <= len - 4; i += 4) {
+                        __m128 a = load_four(src + i);
+                        __m128 b = load_four(src + i + K);
+                        __m128 c = load_four(src + i + 2 * static_cast<size_t>(K));
+                        __m128 d = load_four(src + i + 3 * static_cast<size_t>(K));
+                        _MM_TRANSPOSE4_PS(a, b, c, d);
+                        _mm_store_ps(weights[i] + j, a);
+                        _mm_store_ps(weights[i + 1] + j, b);
+                        _mm_store_ps(weights[i + 2] + j, c);
+                        _mm_store_ps(weights[i + 3] + j, d);
+                    }
+                    for (; i < len; ++i) {
+                        for (int h = 0; h < 4; ++h) weights[i][j + h] = scalar(src[i + static_cast<size_t>(h) * K]);
+                    }
+                }
+                const float* x = A + static_cast<size_t>(m) * K + k;
+                int i = 0;
+                for (; i <= count - 6; i += 6) accumulate<6>(x + static_cast<size_t>(i) * K, K, weights, len, sums + i);
+                if (i <= count - 3) {
+                    accumulate<3>(x + static_cast<size_t>(i) * K, K, weights, len, sums + i);
+                    i += 3;
+                }
+                for (; i < count; ++i) accumulate<1>(x + static_cast<size_t>(i) * K, K, weights, len, sums + i);
+                k += len;
+            }
+            for (int i = 0; i < count; ++i) {
+                float* dest = C + static_cast<size_t>(m + i) * N + n;
+                for (int j = 0; j < width; ++j) {
+                    const float dot = sums[i][j], offset = bias ? bias[n + j] : 0.0f;
+                    if (!add) dest[j] = dot + offset;
+                    else if (m + i < full) dest[j] += dot + offset;
+                    else dest[j] = dest[j] + dot + offset;
+                }
+            }
+            m += count;
+        }
+    }
+#endif
+    for (; n < N; ++n) {
+        const W* w = B + static_cast<size_t>(n) * K;
+        const float offset = bias ? bias[n] : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            const float* x = A + static_cast<size_t>(m) * K;
+            float dot = 0.0f;
+            for (int k = 0; k < K; ++k) dot += x[k] * scalar(w[k]);
+            float& out = C[static_cast<size_t>(m) * N + n];
+            if (!add) out = dot + offset;
+            else if (m < full) out += dot + offset;
+            else out = out + dot + offset;
         }
     }
 }
 
-void gemm_nt_f32_bf16_impl(
-    int32_t M, int32_t N, int32_t K,
-    const float* A, const uint16_t* B, const float* bias, float* C, bool add_to_c
-) {
-    int32_t m = 0;
-    for (; m + 4 <= M; m += 4) {
-        const float* a0 = A + static_cast<size_t>(m + 0) * K;
-        const float* a1 = A + static_cast<size_t>(m + 1) * K;
-        const float* a2 = A + static_cast<size_t>(m + 2) * K;
-        const float* a3 = A + static_cast<size_t>(m + 3) * K;
-        float* c0 = C + static_cast<size_t>(m + 0) * N;
-        float* c1 = C + static_cast<size_t>(m + 1) * N;
-        float* c2 = C + static_cast<size_t>(m + 2) * N;
-        float* c3 = C + static_cast<size_t>(m + 3) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const uint16_t* b = B + static_cast<size_t>(n) * K;
-            float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
-            for (int32_t k = 0; k < K; ++k) {
-                float bv = bf16_to_f32(b[k]);
-                r0 += a0[k] * bv;
-                r1 += a1[k] * bv;
-                r2 += a2[k] * bv;
-                r3 += a3[k] * bv;
-            }
-            float bv_bias = bias ? bias[n] : 0.0f;
-            if (add_to_c) {
-                c0[n] += r0 + bv_bias;
-                c1[n] += r1 + bv_bias;
-                c2[n] += r2 + bv_bias;
-                c3[n] += r3 + bv_bias;
-            } else {
-                c0[n] = r0 + bv_bias;
-                c1[n] = r1 + bv_bias;
-                c2[n] = r2 + bv_bias;
-                c3[n] = r3 + bv_bias;
-            }
-        }
-    }
-    for (; m < M; ++m) {
-        const float* a0 = A + static_cast<size_t>(m) * K;
-        float* c0 = C + static_cast<size_t>(m) * N;
-        for (int32_t n = 0; n < N; ++n) {
-            const uint16_t* b = B + static_cast<size_t>(n) * K;
-            float r0 = 0.0f;
-            for (int32_t k = 0; k < K; ++k) r0 += a0[k] * bf16_to_f32(b[k]);
-            float bv_bias = bias ? bias[n] : 0.0f;
-            c0[n] = add_to_c ? (c0[n] + r0 + bv_bias) : (r0 + bv_bias);
-        }
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__aarch64__) && defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void project_rows(int32_t M, int32_t N, int32_t K, const float* A, const TensorView& B,
+                  const float* bias, float* C, bool add_to_c, size_t offset) {
+    if (B.dtype == DType::BF16) {
+        gemm_nt_f32_bf16_impl(M, N, K, A, B.bf16() + offset, bias, C, add_to_c);
+    } else {
+        gemm_nt_f32_f32_impl(M, N, K, A, B.f32() + offset, bias, C, add_to_c);
     }
 }
 #endif
@@ -781,23 +769,48 @@ void gemm_nt_f32_bf16_impl(
 }  // namespace
 
 #ifndef MIKIRI_GEMM
-#define MIKIRI_GEMM linear_f32
+void linear_f32(
+    int32_t M, int32_t N, int32_t K, const float* A, const TensorView& B,
+    const float* bias, float* C, bool add_to_c
+) {
+    detail::linear(M, N, K, A, B, bias, C, add_to_c);
+}
+#define MIKIRI_GEMM detail::linear
 #endif
 
 void MIKIRI_GEMM(
     int32_t M, int32_t N, int32_t K,
-    const float* A, const TensorView& B, const float* bias, float* C, bool add_to_c
+    const float* A, const TensorView& B, const float* bias, float* C, bool add_to_c,
+    int32_t first_weight, [[maybe_unused]] float* relu_scratch
 ) {
-    if (B.shape.size() != 2 || B.shape[0] != N || B.shape[1] != K) {
+    if (B.shape.size() != 2 || B.shape[1] != K ||
+        (first_weight < 0 ? B.shape[0] != N : static_cast<int64_t>(first_weight) + N > B.shape[0])) {
         throw std::runtime_error("mikiri: linear_f32 weight shape mismatch");
     }
-    if (B.dtype == DType::BF16) {
-        gemm_nt_f32_bf16_impl(M, N, K, A, B.bf16(), bias, C, add_to_c);
-    } else if (B.dtype == DType::F32) {
-        gemm_nt_f32_f32_impl(M, N, K, A, B.f32(), bias, C, add_to_c);
-    } else {
+    if (B.dtype != DType::BF16 && B.dtype != DType::F32) {
         throw std::runtime_error("mikiri: unsupported weight dtype in linear_f32");
     }
+    const size_t offset = first_weight > 0 ? static_cast<size_t>(first_weight) * K : 0;
+#if defined(MIKIRI_SIMD_GEMM)
+#if defined(__AVX2__) && !defined(__AVX512F__)
+    if (relu_scratch && add_to_c && !bias) {
+        const int done = B.dtype == DType::F32
+            ? sparse::run(M, N, K, A, B.f32() + offset, C, relu_scratch)
+            : sparse::run(M, N, K, A, B.bf16() + offset, C, relu_scratch);
+        if (done == M) return;
+        A += static_cast<size_t>(done) * K;
+        C += static_cast<size_t>(done) * N;
+        M -= done;
+    }
+#endif
+    if (B.dtype == DType::BF16) simd_gemm(M, N, K, A, B.bf16() + offset, bias, C, add_to_c);
+    else simd_gemm(M, N, K, A, B.f32() + offset, bias, C, add_to_c);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    project_rows(M, N, K, A, B, bias, C, add_to_c, offset);
+#else
+    if (B.dtype == DType::BF16) ordered_gemm(M, N, K, A, B.bf16() + offset, bias, C, add_to_c);
+    else ordered_gemm(M, N, K, A, B.f32() + offset, bias, C, add_to_c);
+#endif
 }
 
 }  // namespace mikiri

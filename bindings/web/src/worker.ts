@@ -12,6 +12,7 @@ import { loadModelBytesWithCache } from "./opfs_cache.ts";
 import { ReferenceMikiriBackend } from "./reference_backend.ts";
 import { type MikiriManifest, parseMikiriPackage } from "./safetensors.ts";
 import {
+  type ForwardOutput,
   type MikiriComputeBackend,
   type MikiriComputeRing,
   WebGpuMikiriBackend,
@@ -29,6 +30,7 @@ export interface WasmModuleLike {
   _malloc(bytes: number): number;
   _free(ptr: number): void;
   _mikiri_last_error(): number;
+  mikiriLoadModel?(bytes: Uint8Array): number;
   _mikiri_model_load_bytes(ptr: number, len: number): number;
   _mikiri_model_destroy(model: number): void;
   _mikiri_session_create_v2(
@@ -62,11 +64,18 @@ export interface WasmModuleLike {
   HEAPF32: Float32Array;
 }
 
+function idleResult(frames: number): StepAnalysisResult {
+  return { acted: false, frames_consumed: frames, chosen_action: -1, reply: null, top_k: [] };
+}
+
+const REPLAY_FRAMES = 16;
+
 export class MikiriWorkerController {
   private backendKind: ResolvedBackendKind | null = null;
   private manifest: MikiriManifest | null = null;
   private compute: MikiriComputeBackend | null = null;
   private ring: MikiriComputeRing | null = null;
+  private historyLost = false;
   private wasm: WasmModuleLike | null = null;
   private wasmModelPtr = 0;
   private wasmSessionPtr = 0;
@@ -103,18 +112,22 @@ export class MikiriWorkerController {
         case "analyze_log": {
           const results: StepAnalysisResult[] = [];
           const total = req.events.length;
-          for (let i = 0; i < total; i++) {
-            const res = await this.handleFeed(req.events[i], Boolean(req.withOutcome));
-            results.push(res);
-            if ((i & 7) === 7 || i + 1 === total) {
-              this.post({ id: req.id, kind: "progress", stage: "analyze", completed: i + 1, total });
+          const withOutcome = Boolean(req.withOutcome);
+          for (let i = 0; i < total; i += 8) {
+            const end = Math.min(i + 8, total);
+            if (this.backendKind === "wasm") {
+              for (let j = i; j < end; j++) results.push(await this.handleFeed(req.events[j], withOutcome));
+            } else {
+              await this.handleFeed(req.events.slice(i, end), withOutcome, results);
             }
+            this.post({ id: req.id, kind: "progress", stage: "analyze", completed: end, total });
           }
           this.post({ id: req.id, ok: true, kind: "analyze_log", results });
           return;
         }
         case "reset_hand": {
           this.ring?.reset();
+          this.historyLost = false;
           if (this.wasm && this.wasmSessionPtr) {
             this.wasm._mikiri_session_reset_hand(this.wasmSessionPtr);
           }
@@ -188,20 +201,25 @@ export class MikiriWorkerController {
     if (options.wasmUrl) {
       const modFactory = (await import(options.wasmUrl)).default as () => Promise<WasmModuleLike>;
       const wasm = await modFactory();
-      const bufPtr = wasm._malloc(rawBytes.byteLength);
-      if (!bufPtr) throw new Error("mikiri: failed allocating WASM model buffer");
-      try {
-        wasm.HEAPU8.set(rawBytes, bufPtr);
-        const modelPtr = wasm._mikiri_model_load_bytes(bufPtr, rawBytes.byteLength);
-        if (!modelPtr) {
-          const ePtr = wasm._mikiri_last_error();
-          throw new Error(ePtr ? wasm.UTF8ToString(ePtr) : "mikiri: WASM model load failed");
+      let modelPtr: number;
+      if (wasm.mikiriLoadModel) {
+        modelPtr = wasm.mikiriLoadModel(rawBytes);
+      } else {
+        const bufPtr = wasm._malloc(rawBytes.byteLength);
+        if (!bufPtr) throw new Error("mikiri: failed allocating WASM model buffer");
+        try {
+          wasm.HEAPU8.set(rawBytes, bufPtr);
+          modelPtr = wasm._mikiri_model_load_bytes(bufPtr, rawBytes.byteLength);
+        } finally {
+          wasm._free(bufPtr);
         }
-        this.wasm = wasm;
-        this.wasmModelPtr = modelPtr;
-      } finally {
-        wasm._free(bufPtr);
       }
+      if (!modelPtr) {
+        const ePtr = wasm._mikiri_last_error();
+        throw new Error(ePtr ? wasm.UTF8ToString(ePtr) : "mikiri: WASM model load failed");
+      }
+      this.wasm = wasm;
+      this.wasmModelPtr = modelPtr;
 
       this.wasmSessionPtr = this.withCString(options.bot, botPtr => wasm._mikiri_session_create_v2(
         this.wasmModelPtr, options.seat, options.eastOnly ? 1 : 0, botPtr, options.topK ?? 8,
@@ -217,15 +235,16 @@ export class MikiriWorkerController {
       return;
     }
 
-    const wantWebGpu = pref === "webgpu" || (pref === "auto" && (await WebGpuMikiriBackend.isSupported()));
-    if (wantWebGpu) {
+    const adapter = pref === "auto" ? await WebGpuMikiriBackend.requestAdapter().catch(() => undefined) : undefined;
+    if (pref === "webgpu" || adapter) {
       try {
         const wgslUrl = options.wgslUrl ?? new URL("../wgsl/mikiri_v1.wgsl", import.meta.url).href;
         const wgslResp = await fetch(wgslUrl);
         if (!wgslResp.ok) throw new Error(`mikiri: failed loading WGSL shader from '${wgslUrl}'`);
         const wgslSource = await wgslResp.text();
-        this.compute = await WebGpuMikiriBackend.create(pkg, wgslSource);
-        this.ring = this.compute.createRing();
+        const gpu = await WebGpuMikiriBackend.create(pkg, wgslSource, adapter);
+        this.compute = gpu;
+        this.ring = await gpu.createSessionRing();
         this.backendKind = "webgpu";
       } catch (err) {
         if (pref === "auto" && this.wasm && this.wasmSessionPtr) {
@@ -251,17 +270,23 @@ export class MikiriWorkerController {
   }
 
   private formatExternalResult(
-    logits: Float32Array,
-    probabilities: Float32Array,
+    out: ForwardOutput,
     legalMask: Uint8Array,
     framesConsumed: number,
     isLiveWrite: boolean,
     probeEventsJson: string | null,
-    outcomeActionProbs: Float32Array | undefined,
-    outcomeTileDanger: Float32Array | undefined,
-    valueProbs: Float32Array | undefined,
-    temperature: Float32Array | undefined,
+    frame = out.frames - 1,
   ): StepAnalysisResult {
+    const select = (values: Float32Array) => {
+      const stride = values.length / out.frames;
+      return values.subarray(frame * stride, (frame + 1) * stride);
+    };
+    const logits = select(out.logits);
+    const probabilities = select(out.probabilities);
+    const outcomeActionProbs = out.outcomeActionProbs && select(out.outcomeActionProbs);
+    const outcomeTileDanger = out.outcomeTileDanger && select(out.outcomeTileDanger);
+    const valueProbs = out.outcomeValueProbs && select(out.outcomeValueProbs);
+    const temperature = out.outcomeTemperature && select(out.outcomeTemperature);
     const wasm = this.wasm!;
     const logitsPtr = wasm._malloc(logits.byteLength);
     const probsPtr = wasm._malloc(probabilities.byteLength);
@@ -321,7 +346,9 @@ export class MikiriWorkerController {
     }
   }
 
-  private async handleFeed(events: MjaiEvent | MjaiEvent[], withOutcome: boolean): Promise<StepAnalysisResult> {
+  private async handleFeed(
+    events: MjaiEvent | MjaiEvent[], withOutcome: boolean, log?: StepAnalysisResult[],
+  ): Promise<StepAnalysisResult> {
     if (!this.manifest || !this.backendKind) {
       throw new Error("mikiri: worker not initialized");
     }
@@ -339,79 +366,121 @@ export class MikiriWorkerController {
     const evList = Array.isArray(events) ? events : [events];
     const a = this.manifest.actor;
     const cellElems = a.keys * a.slots;
-    const cellsPtr = this.wasm._malloc(cellElems * 2);
-    const maskPtr = this.wasm._malloc(a.actions);
-    const emitPtr = this.wasm._malloc(4);
-    const resetPtr = this.wasm._malloc(4);
-    let lastMask: Uint8Array | null = null;
-    let lastOut: Awaited<ReturnType<MikiriComputeBackend["advance"]>> | null = null;
+    const wasm = this.wasm;
+    const compute = this.compute;
+    const ring = this.ring;
+    const capacity = Math.max(1, Math.min(evList.length, REPLAY_FRAMES));
+    const cells = new Int16Array(capacity * cellElems);
+    const masks = new Uint8Array(capacity * a.actions);
+    const cellsPtr = wasm._malloc(cellElems * 2);
+    const maskPtr = wasm._malloc(a.actions);
+    const emitPtr = wasm._malloc(4);
+    const resetPtr = wasm._malloc(4);
+    let lastOut: ForwardOutput | undefined;
+    let lastMaskEnd = 0;
     let consumed = 0;
+    let buffered = 0;
+    const firstEvent = log?.length ?? 0;
+    const indices = log && new Int32Array(capacity);
+    const flush = async (keepResults = true) => {
+      const frames = buffered;
+      buffered = 0;
+      const outcomes = keepResults && withOutcome;
+      lastMaskEnd = frames * a.actions;
+      const historyOnly = !keepResults || (!outcomes && masks[lastMaskEnd - 1]);
+      const results = historyOnly ? "history" : log && outcomes ? "all" : "last";
+      let out: ForwardOutput;
+      try {
+        out = await compute.advance(ring, cells.subarray(0, frames * cellElems),
+          masks.subarray(0, lastMaskEnd), frames, outcomes, results);
+      } catch (error) {
+        this.historyLost = true;
+        throw error;
+      }
+      if (log && indices && keepResults) {
+        for (let f = 0; f < frames; f++) {
+          const mask = masks.subarray(f * a.actions, (f + 1) * a.actions);
+          log[indices[f]] = mask[a.actions - 1] && !withOutcome
+            ? idleResult(1)
+            : this.formatExternalResult(out, mask, 1, true, null, f + out.frames - frames);
+        }
+      }
+      return out;
+    };
 
     try {
+      if (!cellsPtr || !maskPtr || !emitPtr || !resetPtr) throw new Error("mikiri: WASM malloc failed in feed");
       for (let ei = 0; ei < evList.length; ei++) {
         const ev = evList[ei];
-        const isLastEv = ei + 1 === evList.length;
-        const evStr = JSON.stringify(ev);
-
-        // Atomic riichi bridge: if server echoed our own `reach`, reply immediately with the cached `dahai`.
-        const pendingReply = this.withCString(evStr, (evPtr) => {
-          const outPtr = this.wasm!._mikiri_session_consume_pending_riichi_json(
-            this.wasmSessionPtr, evPtr, consumed,
+        if (this.historyLost && ev.type !== "start_kyoku" && ev.type !== "start_game") {
+          throw new Error("mikiri: reset the hand after a failed history update");
+        }
+        const pendingReply = this.withCString(JSON.stringify(ev), (ptr) => {
+          if (ev.type === "reach") {
+            const outPtr = wasm._mikiri_session_consume_pending_riichi_json(this.wasmSessionPtr, ptr, log ? 0 : consumed);
+            if (!outPtr) throw new Error(this.wasmLastError());
+            const reply = wasm.UTF8ToString(outPtr);
+            if (reply) return reply;
+          }
+          const rc = wasm._mikiri_session_apply_and_project(
+            this.wasmSessionPtr, ptr, cellsPtr, maskPtr, emitPtr, resetPtr,
           );
-          if (!outPtr) throw new Error(this.wasmLastError());
-          return this.wasm!.UTF8ToString(outPtr);
+          if (rc !== 0) throw new Error(this.wasmLastError());
+          return "";
         });
-        if (pendingReply.length > 0) {
-          if (isLastEv) {
+        if (pendingReply) {
+          if (log) {
+            log[firstEvent + ei] = JSON.parse(pendingReply) as StepAnalysisResult;
+          } else if (ei + 1 === evList.length) {
+            if (buffered) await flush(false);
             return JSON.parse(pendingReply) as StepAnalysisResult;
           }
           continue;
         }
 
-        const rc = this.withCString(evStr, (evPtr) =>
-          this.wasm!._mikiri_session_apply_and_project(
-            this.wasmSessionPtr, evPtr, cellsPtr, maskPtr, emitPtr, resetPtr,
-          ),
-        );
-        if (rc !== 0) throw new Error(this.wasmLastError());
-        if (this.wasm.HEAP32[resetPtr >> 2] !== 0) {
-          this.ring.reset();
-          lastOut = null;
-          lastMask = null;
+        if (wasm.HEAP32[resetPtr >> 2] !== 0) {
+          try {
+            if (log && buffered) await flush();
+          } finally {
+            ring.reset();
+            this.historyLost = false;
+            buffered = 0;
+            lastOut = undefined;
+          }
         }
-        if (this.wasm.HEAP32[emitPtr >> 2] !== 0) {
-          const cells = this.wasm.HEAP16.slice(cellsPtr >> 1, (cellsPtr >> 1) + cellElems);
-          const mask = this.wasm.HEAPU8.slice(maskPtr, maskPtr + a.actions);
-          lastOut = await this.compute.advance(this.ring, cells, mask, 1, withOutcome);
-          lastMask = mask;
-          consumed += 1;
+        if (wasm.HEAP32[emitPtr >> 2] !== 0) {
+          if (buffered === capacity) await flush(false);
+          cells.set(wasm.HEAP16.subarray(cellsPtr >> 1, (cellsPtr >> 1) + cellElems), buffered * cellElems);
+          masks.set(wasm.HEAPU8.subarray(maskPtr, maskPtr + a.actions), buffered * a.actions);
+          if (indices) indices[buffered] = firstEvent + ei;
+          consumed++;
+          buffered++;
+          if (withOutcome && !this.manifest.outcome) throw new Error("mikiri: model does not include an outcome decoder");
+          const acting = !masks[buffered * a.actions - 1];
+          if (log && (acting || buffered === capacity)) await flush();
+        } else if (log) {
+          log[firstEvent + ei] = idleResult(0);
         }
       }
+      if (buffered) lastOut = await flush();
+    } catch (error) {
+      if (buffered) await flush(false);
+      throw error;
     } finally {
-      this.wasm._free(cellsPtr);
-      this.wasm._free(maskPtr);
-      this.wasm._free(emitPtr);
-      this.wasm._free(resetPtr);
+      wasm._free(cellsPtr);
+      wasm._free(maskPtr);
+      wasm._free(emitPtr);
+      wasm._free(resetPtr);
     }
 
-    if (!lastOut || !lastMask) {
-      return { acted: false, frames_consumed: consumed, chosen_action: -1, reply: null, top_k: [] };
-    }
-    return this.formatExternalResult(
-      lastOut.logits,
-      lastOut.probabilities,
-      lastMask,
-      consumed,
-      true,
-      null,
-      lastOut.outcomeActionProbs,
-      lastOut.outcomeTileDanger,
-      lastOut.outcomeValueProbs,
-      lastOut.outcomeTemperature,
-    );
+    if (log) return log[log.length - 1];
+    if (!lastOut) return idleResult(consumed);
+    if (!withOutcome && masks[lastMaskEnd - 1]) return idleResult(consumed);
+    return this.formatExternalResult(lastOut, masks.subarray(lastMaskEnd - a.actions, lastMaskEnd), consumed, true, null);
   }
 
   private async handleProbe(events: MjaiEvent | MjaiEvent[], withOutcome: boolean): Promise<StepAnalysisResult> {
+    if (this.historyLost) throw new Error("mikiri: reset the hand after a failed history update");
     if (!this.manifest || !this.backendKind) {
       throw new Error("mikiri: worker not initialized");
     }
@@ -443,6 +512,7 @@ export class MikiriWorkerController {
     let branchCells: Int16Array;
     let branchMasks: Uint8Array;
     try {
+      if (!cellsPtr || !masksPtr || !framesPtr || !resetPtr) throw new Error("mikiri: WASM malloc failed in probe");
       const rc = this.withCString(jsonStr, (ptr) =>
         this.wasm!._mikiri_session_project_probe(
           this.wasmSessionPtr, ptr, maxFrames, cellsPtr, masksPtr, framesPtr, resetPtr,
@@ -450,9 +520,7 @@ export class MikiriWorkerController {
       );
       if (rc !== 0) throw new Error(this.wasmLastError());
       frames = this.wasm.HEAP32[framesPtr >> 2];
-      if (frames === 0) {
-        return { acted: false, frames_consumed: 0, chosen_action: -1, reply: null, top_k: [] };
-      }
+      if (frames === 0) return idleResult(0);
       branchCells = this.wasm.HEAP16.slice(cellsPtr >> 1, (cellsPtr >> 1) + frames * cellElems);
       branchMasks = this.wasm.HEAPU8.slice(masksPtr, masksPtr + frames * a.actions);
     } finally {
@@ -462,37 +530,26 @@ export class MikiriWorkerController {
       this.wasm._free(resetPtr);
     }
 
-    const out = await this.compute.probe(this.ring, branchCells, branchMasks, frames, withOutcome);
-    const lastIdx = frames - 1;
-    const lastLogits = out.logits.subarray(lastIdx * a.actions, (lastIdx + 1) * a.actions);
-    const lastProbs = out.probabilities.subarray(lastIdx * a.actions, (lastIdx + 1) * a.actions);
-    const lastMask = branchMasks.subarray(lastIdx * a.actions, (lastIdx + 1) * a.actions);
-
-    let lastOutcomeAct: Float32Array | undefined;
-    let lastOutcomeTile: Float32Array | undefined;
-    if (withOutcome && this.manifest.outcome && out.outcomeActionProbs && out.outcomeTileDanger) {
-      const o = this.manifest.outcome;
-      const oaStride = a.actions * o.ending_classes;
-      const tdStride = this.manifest.riichi.physical_tiles * o.opponents * o.tile_danger_classes;
-      lastOutcomeAct = out.outcomeActionProbs.subarray(lastIdx * oaStride, (lastIdx + 1) * oaStride);
-      lastOutcomeTile = out.outcomeTileDanger.subarray(lastIdx * tdStride, (lastIdx + 1) * tdStride);
+    if (!withOutcome && branchMasks[frames * a.actions - 1]) return idleResult(frames);
+    const branch = frames > REPLAY_FRAMES ? this.ring.clone() : this.ring;
+    try {
+      let start = 0;
+      while (frames - start > REPLAY_FRAMES) {
+        const end = start + REPLAY_FRAMES;
+        await this.compute.advance(branch, branchCells.subarray(start * cellElems, end * cellElems),
+          branchMasks.subarray(start * a.actions, end * a.actions), REPLAY_FRAMES, false, "history");
+        start = end;
+      }
+      const out = await this.compute.probe(branch, branchCells.subarray(start * cellElems),
+        branchMasks.subarray(start * a.actions), frames - start, withOutcome, "last");
+      return this.formatExternalResult(out, branchMasks.subarray(-a.actions), frames, false, jsonStr);
+    } finally {
+      if (branch !== this.ring) branch.destroy();
     }
-
-    return this.formatExternalResult(
-      lastLogits,
-      lastProbs,
-      lastMask,
-      frames,
-      false,
-      jsonStr,
-      lastOutcomeAct,
-      lastOutcomeTile,
-      out.outcomeValueProbs?.subarray(lastIdx * this.manifest.outcome!.value_bins),
-      out.outcomeTemperature?.subarray(lastIdx),
-    );
   }
 
   public dispose(): void {
+    this.historyLost = false;
     this.ring?.destroy();
     this.ring = null;
     this.compute?.destroy();

@@ -1,17 +1,39 @@
 #include "mikiri/core/runtime.hpp"
 #include "mikiri/core/gemm.hpp"
+#include "mikiri/core/softmax.hpp"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 
-#if defined(__AVX512F__)
+#if !defined(__EMSCRIPTEN__) && !defined(_M_ARM64EC) && \
+    ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))) || defined(_M_X64))
+#define MIKIRI_AVX_ATTENTION
+#include "mikiri/core/x86.hpp"
+#endif
+#if defined(__SSE__) || defined(_M_X64) || defined(MIKIRI_AVX_ATTENTION)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 namespace mikiri {
 namespace {
+
+constexpr size_t scratch_alignment = 64;
+constexpr size_t scratch_padding = scratch_alignment / sizeof(float) - 1;
+
+inline float* aligned_data(std::vector<float>& storage) {
+    const size_t bytes = -reinterpret_cast<uintptr_t>(storage.data()) & (scratch_alignment - 1);
+    return storage.data() + bytes / sizeof(float);
+}
 
 inline void relu_squared(float* values, size_t count) {
     size_t i = 0;
@@ -22,10 +44,35 @@ inline void relu_squared(float* values, size_t count) {
         const __m512 v = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ), x);
         _mm512_storeu_ps(values + i, _mm512_mul_ps(v, v));
     }
+#elif defined(__SSE__) || defined(_M_X64)
+    for (; i + 4 <= count; i += 4) {
+        const __m128 v = _mm_max_ps(_mm_loadu_ps(values + i), _mm_setzero_ps());
+        _mm_storeu_ps(values + i, _mm_mul_ps(v, v));
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    for (; i + 4 <= count; i += 4) {
+        const auto x = vld1q_f32(values + i);
+        const auto v = vbslq_f32(vcgtzq_f32(x), x, vdupq_n_f32(0.0f));
+        vst1q_f32(values + i, vmulq_f32(v, v));
+    }
+#elif defined(__wasm_simd128__)
+    for (; i + 4 <= count; i += 4) {
+        const auto x = wasm_v128_load(values + i);
+        const auto v = wasm_v128_and(x, wasm_f32x4_gt(x, wasm_f32x4_splat(0.0f)));
+        wasm_v128_store(values + i, wasm_f32x4_mul(v, v));
+    }
 #endif
     for (; i < count; ++i) {
         const float v = values[i] > 0.0f ? values[i] : 0.0f;
         values[i] = v * v;
+    }
+}
+
+inline void round_bf16(float* x, int count, uint8_t* packed = nullptr) {
+    for (int i = 0; i < count; ++i) {
+        const uint16_t bits = f32_to_bf16_rne(x[i]);
+        x[i] = bf16_to_f32(bits);
+        if (packed) std::memcpy(packed + i * sizeof(bits), &bits, sizeof(bits));
     }
 }
 
@@ -50,14 +97,38 @@ inline void temporal_scores(const float* query, const float* keys, int count, in
 
 inline void rms_norm_rows(const float* in, float* out, int32_t num_rows, int32_t dim, float eps) {
     const float inv_dim = 1.0f / static_cast<float>(dim);
-    for (int32_t r = 0; r < num_rows; ++r) {
-        const float* x = in + static_cast<size_t>(r) * dim;
-        float* y = out + static_cast<size_t>(r) * dim;
-        float sum_sq = 0.0f;
-        for (int32_t d = 0; d < dim; ++d) sum_sq += x[d] * x[d];
-        const float scale = 1.0f / std::sqrt(sum_sq * inv_dim + eps);
-        for (int32_t d = 0; d < dim; ++d) y[d] = x[d] * scale;
+    const size_t width = dim;
+    auto normalize = [&](int row, float sum, int begin) {
+        const float* x = in + static_cast<size_t>(row) * width;
+        float* y = out + static_cast<size_t>(row) * width;
+        for (int d = begin; d < dim; ++d) sum += x[d] * x[d];
+        const float scale = 1.0f / std::sqrt(sum * inv_dim + eps);
+        for (int d = 0; d < dim; ++d) y[d] = x[d] * scale;
+    };
+    int r = 0;
+#if (defined(__SSE__) || defined(_M_X64)) && FLT_EVAL_METHOD == 0 && !defined(__FMA__) && !defined(__FP_FAST_FMAF) && \
+    !(defined(_MSC_VER) && defined(__AVX2__))
+    for (; r <= num_rows - 4; r += 4) {
+        const float* x = in + static_cast<size_t>(r) * width;
+        __m128 acc = _mm_setzero_ps();
+        int d = 0;
+        for (; d <= dim - 4; d += 4) {
+            __m128 a = _mm_loadu_ps(x + d);
+            __m128 b = _mm_loadu_ps(x + d + width);
+            __m128 c = _mm_loadu_ps(x + d + 2 * width);
+            __m128 e = _mm_loadu_ps(x + d + 3 * width);
+            _MM_TRANSPOSE4_PS(a, b, c, e);
+            acc = _mm_add_ps(acc, _mm_mul_ps(a, a));
+            acc = _mm_add_ps(acc, _mm_mul_ps(b, b));
+            acc = _mm_add_ps(acc, _mm_mul_ps(c, c));
+            acc = _mm_add_ps(acc, _mm_mul_ps(e, e));
+        }
+        alignas(16) float sums[4];
+        _mm_store_ps(sums, acc);
+        for (int i = 0; i < 4; ++i) normalize(r + i, sums[i], d);
     }
+#endif
+    for (; r < num_rows; ++r) normalize(r, 0.0f, 0);
 }
 
 inline void rms_norm_inplace_with_gain(float* x, const float* gain, int32_t dim, float eps) {
@@ -85,7 +156,11 @@ inline void softmax_inplace(float* x, int32_t len) {
         if (x[i] > mx) mx = x[i];
     }
     float sum = 0.0f;
-    for (int32_t i = 0; i < len; ++i) {
+    int32_t i = 0;
+#if defined(MIKIRI_MINGW_SOFTMAX)
+    if (len >= 8 && detail::can_vectorize_exp()) i = detail::exp_prefix(x, len, mx, sum);
+#endif
+    for (; i < len; ++i) {
         float e = std::exp(x[i] - mx);
         x[i] = e;
         sum += e;
@@ -95,9 +170,56 @@ inline void softmax_inplace(float* x, int32_t len) {
 }
 
 // Read adjacent keys together without changing the dimension order of any dot product.
-void transpose_keys(const float* keys, size_t stride, size_t count, int dim, float* dst) {
-    for (size_t i = 0; i < count; ++i) {
-        for (int d = 0; d < dim; ++d) dst[d * count + i] = keys[i * stride + d];
+template<bool BF16>
+void transpose_keys(const void* src, size_t stride, size_t count, int dim, float* dst, size_t pitch) {
+    constexpr size_t bytes = BF16 ? 2 : 4;
+    const auto* keys = static_cast<const uint8_t*>(src);
+    auto one = [=](size_t i) {
+        if constexpr (BF16) {
+            uint16_t w;
+            std::memcpy(&w, keys + i * bytes, bytes);
+            return bf16_to_f32(w);
+        } else {
+            float w;
+            std::memcpy(&w, keys + i * bytes, bytes);
+            return w;
+        }
+    };
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    for (; i + 4 <= count; i += 4) {
+        int d = 0;
+        for (; d <= dim - 4; d += 4) {
+            const auto* tile = keys + (i * stride + d) * bytes;
+            auto load = [&](int r) {
+                const auto* row = tile + r * stride * bytes;
+                if constexpr (BF16) {
+                    const __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row));
+                    return _mm_castsi128_ps(_mm_unpacklo_epi16(_mm_setzero_si128(), v));
+                } else {
+                    __m128 v;
+                    std::memcpy(&v, row, sizeof(v));
+                    return v;
+                }
+            };
+            __m128 a = load(0);
+            __m128 b = load(1);
+            __m128 c = load(2);
+            __m128 e = load(3);
+            _MM_TRANSPOSE4_PS(a, b, c, e);
+            float* out = dst + d * pitch + i;
+            _mm_storeu_ps(out, a);
+            _mm_storeu_ps(out + pitch, b);
+            _mm_storeu_ps(out + 2 * pitch, c);
+            _mm_storeu_ps(out + 3 * pitch, e);
+        }
+        for (; d < dim; ++d) {
+            for (int j = 0; j < 4; ++j) dst[d * pitch + i + j] = one((i + j) * stride + d);
+        }
+    }
+#endif
+    for (; i < count; ++i) {
+        for (int d = 0; d < dim; ++d) dst[d * pitch + i] = one(i * stride + d);
     }
 }
 
@@ -147,67 +269,503 @@ void attention_values(const float* scores, const float* values, int stride, int 
     for (; d < dim; ++d) attention_value_block<1>(scores, values + d, stride, count, out + d);
 }
 
-void spatial_attention(int frames, int keys, int heads, int dim, float scale, const float* q,
-                       const float* k, const float* v, int stride, float* out, Workspace& ws) {
-    ws.head_buf.resize(static_cast<size_t>(keys) * dim);
-    for (int bt = 0; bt < frames; ++bt) {
-        for (int h = 0; h < heads; ++h) {
-            const size_t offset = static_cast<size_t>(bt) * keys * stride + static_cast<size_t>(h) * dim;
-            transpose_keys(k + offset, stride, keys, dim, ws.head_buf.data());
-            for (int i = 0; i < keys; ++i) {
-                const float* query = q + offset + static_cast<size_t>(i) * stride;
-                transposed_scores(query, ws.head_buf.data(), keys, keys, dim, scale, ws.scores.data());
-                softmax_inplace(ws.scores.data(), keys);
-                float* dst = out + ((static_cast<size_t>(bt) * keys + i) * heads + h) * dim;
-                attention_values(ws.scores.data(), v + offset, stride, keys, dim, dst);
+constexpr int query_block = 4;
+#if defined(MIKIRI_AVX_ATTENTION)
+#if defined(_MSC_VER) && !defined(__clang__)
+__forceinline __m256 attention_madd(__m256 sum, __m256 x, __m256 y) {
+    return _mm256_add_ps(sum, _mm256_mul_ps(x, y));
+}
+#else
+__attribute__((target("avx2"))) inline __m256 attention_madd(__m256 sum, __m256 x, __m256 y) {
+    return sum + x * y;
+}
+#endif
+
+struct HistoryView {
+    const uint8_t* keys;
+    const uint8_t* values;
+    const float* current_v;
+    const uint8_t* current_k;
+    int start;
+    int capacity;
+    int count;
+    int dim;
+};
+
+template<int Group, bool Decode>
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((target("avx2")))
+#endif
+void stream_attention(const HistoryView& h, const float* q, float* out, float* decoder, float scale, float* scores) {
+    constexpr int rows = Decode ? 2 * Group : Group;
+    constexpr int vectors = rows <= 6 ? 2 : 1;
+    const int count = h.count;
+    const int dim = h.dim;
+    const int pitch = std::max(8, count);
+    const int previous = count - 1;
+    const size_t stride = static_cast<size_t>(dim) * sizeof(uint16_t);
+    const float* queries[rows];
+    float* result[rows];
+    for (int i = 0; i < Group; ++i) {
+        queries[i] = q + i * dim;
+        result[i] = out + i * dim;
+        if constexpr (Decode) {
+            queries[i + Group] = decoder + i * dim;
+            result[i + Group] = decoder + i * dim;
+        }
+    }
+    for (int j = 0;; j = std::min(j + 8, pitch - 8)) {
+        const uint8_t* src[8];
+        for (int i = 0; i < 8; ++i) {
+            size_t slot = static_cast<size_t>(h.start) + j + i;
+            if (slot >= static_cast<size_t>(h.capacity)) slot -= h.capacity;
+            if (j + i >= previous) {
+                src[i] = h.current_k;
+                continue;
+            }
+            src[i] = h.keys + slot * stride;
+            _mm_prefetch(reinterpret_cast<const char*>(h.values + slot * stride), _MM_HINT_T0);
+            if (previous - j - i > 8) {
+                slot += 8;
+                if (slot >= static_cast<size_t>(h.capacity)) slot -= h.capacity;
+                _mm_prefetch(reinterpret_cast<const char*>(h.keys + slot * stride), _MM_HINT_T0);
+            }
+        }
+        __m256 sums[rows] = {};
+        for (int d = 0; d < dim; d += 8) {
+            __m256i packed[4], pairs[4];
+            for (int i = 0; i < 4; ++i) {
+                const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src[i] + 2 * static_cast<size_t>(d)));
+                const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src[i + 4] + 2 * static_cast<size_t>(d)));
+                packed[i] = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+            }
+            detail::transpose_bf16_pairs(packed, pairs);
+            for (int k = 0; k < 8; k += 2) {
+                const auto z = _mm256_setzero_si256();
+                const auto even = _mm256_castsi256_ps(_mm256_unpacklo_epi16(z, pairs[k / 2]));
+                const auto odd = _mm256_castsi256_ps(_mm256_unpackhi_epi16(z, pairs[k / 2]));
+                for (int i = 0; i < rows; ++i) {
+                    sums[i] = attention_madd(sums[i], _mm256_broadcast_ss(queries[i] + d + k), even);
+                    sums[i] = attention_madd(sums[i], _mm256_broadcast_ss(queries[i] + d + k + 1), odd);
+                }
+            }
+        }
+        for (int i = 0; i < rows; ++i) {
+            float* dst = scores + static_cast<size_t>(i) * pitch + j;
+            _mm256_storeu_ps(dst, _mm256_mul_ps(sums[i], _mm256_set1_ps(scale)));
+        }
+        if (j + 8 == pitch) break;
+    }
+    for (int i = 0; i < rows; ++i) softmax_inplace(scores + static_cast<size_t>(i) * pitch, count);
+    for (int d = 0; d < dim; d += 8 * vectors) {
+        __m256 sums[rows][vectors] = {};
+        int slot = h.start;
+        for (int done = 0; done < previous; slot = 0) {
+            const int end = done + std::min(previous - done, h.capacity - slot);
+            const auto* start = h.values + slot * stride + 2 * static_cast<size_t>(d);
+            const int begin = done;
+            for (; done < end; ++done) {
+                const auto* src = start + static_cast<size_t>(done - begin) * stride;
+                __m256 values[vectors];
+                for (int k = 0; k < vectors; ++k) {
+                    const auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + k * 16));
+                    values[k] = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(v), 16));
+                }
+                for (int i = 0; i < rows; ++i) {
+                    const auto s = _mm256_broadcast_ss(scores + static_cast<size_t>(i) * pitch + done);
+                    for (int k = 0; k < vectors; ++k) sums[i][k] = attention_madd(sums[i][k], s, values[k]);
+                }
+            }
+        }
+        for (int k = 0; k < vectors; ++k) {
+            const auto v = _mm256_loadu_ps(h.current_v + d + k * 8);
+            for (int i = 0; i < rows; ++i) {
+                const auto s = _mm256_broadcast_ss(scores + static_cast<size_t>(i) * pitch + previous);
+                _mm256_storeu_ps(result[i] + d + k * 8, attention_madd(sums[i][k], s, v));
             }
         }
     }
 }
 
-inline void embed_tokens(
-    const TensorView& cell_table,
-    const TensorView& key_table,
-    const std::vector<float>& entry_inv_freq,
-    const int16_t* cells,
-    int32_t B,
-    int32_t T,
-    int32_t K,
-    int32_t slots,
-    int32_t cell_vocab,
-    int32_t D,
-    float* out_rows
-) {
-    const float* ctab = cell_table.f32();
-    const float* ktab = key_table.f32();
-    const int32_t half = D / 2;
-    std::vector<float> cos_buf(static_cast<size_t>(half));
-    std::vector<float> sin_buf(static_cast<size_t>(half));
-
-    for (int32_t b = 0; b < B; ++b) {
-        const float log_alpha = std::log(kAlpha);
-        for (int32_t j = 0; j < half; ++j) {
-            const float angle = log_alpha * entry_inv_freq[static_cast<size_t>(j)];
-            cos_buf[static_cast<size_t>(j)] = std::cos(angle);
-            sin_buf[static_cast<size_t>(j)] = std::sin(angle);
-        }
-        for (int32_t t = 0; t < T; ++t) {
-            for (int32_t k = 0; k < K; ++k) {
-                const size_t row_idx = (static_cast<size_t>(b) * T + t) * K + k;
-                float* dst = out_rows + row_idx * D;
-                std::memcpy(dst, ktab + static_cast<size_t>(k) * D, static_cast<size_t>(D) * sizeof(float));
-                const int16_t* ids = cells + row_idx * slots;
-                for (int32_t s = 0; s < slots; ++s) {
-                    const int32_t id = ids[s];
-                    if (id == -1) continue;
-                    if (id < 0 || id >= cell_vocab) {
-                        throw std::runtime_error("mikiri: cell token id out of vocabulary range");
-                    }
-                    const float* emb = ctab + static_cast<size_t>(id) * D;
-                    for (int32_t d = 0; d < D; ++d) dst[d] += emb[d];
-                }
-                rotate_half_split_inplace(dst, cos_buf.data(), sin_buf.data(), D);
+template<int Rows>
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((target("avx2")))
+#endif
+void attention_tile(const float* q, int q_stride, const float* keys, size_t pitch,
+                    const float* values, int v_stride, int count, int dim, float scale,
+                    float* scores, float* out, int out_stride) {
+    for (int j = 0;; j = std::min(j + 16, count - 16)) {
+        __m256 lo[Rows] = {}, hi[Rows] = {};
+        for (int d = 0; d < dim; ++d) {
+            const float* row = keys + d * pitch + j;
+            const __m256 k0 = _mm256_loadu_ps(row);
+            const __m256 k1 = _mm256_loadu_ps(row + 8);
+            for (int i = 0; i < Rows; ++i) {
+                const __m256 x = _mm256_broadcast_ss(q + static_cast<size_t>(i) * q_stride + d);
+                lo[i] = attention_madd(lo[i], x, k0);
+                hi[i] = attention_madd(hi[i], x, k1);
             }
+        }
+        const __m256 s = _mm256_set1_ps(scale);
+        for (int i = 0; i < Rows; ++i) {
+            float* dst = scores + static_cast<size_t>(i) * count + j;
+            _mm256_storeu_ps(dst, _mm256_mul_ps(lo[i], s));
+            _mm256_storeu_ps(dst + 8, _mm256_mul_ps(hi[i], s));
+        }
+        if (j + 16 == count) break;
+    }
+    for (int i = 0; i < Rows; ++i) softmax_inplace(scores + static_cast<size_t>(i) * count, count);
+    if (dim < 16) {
+        for (int d = 0;; d = dim - 8) {
+            __m256 sum[Rows] = {};
+            for (int j = 0; j < count; ++j) {
+                const __m256 v = _mm256_loadu_ps(values + static_cast<size_t>(j) * v_stride + d);
+                for (int i = 0; i < Rows; ++i) {
+                    const __m256 s = _mm256_broadcast_ss(scores + static_cast<size_t>(i) * count + j);
+                    sum[i] = attention_madd(sum[i], s, v);
+                }
+            }
+            for (int i = 0; i < Rows; ++i) _mm256_storeu_ps(out + static_cast<size_t>(i) * out_stride + d, sum[i]);
+            if (d + 8 == dim) return;
+        }
+    }
+    for (int d = 0;; d = std::min(d + 16, dim - 16)) {
+        __m256 lo[Rows] = {}, hi[Rows] = {};
+        for (int j = 0; j < count; ++j) {
+            const float* row = values + static_cast<size_t>(j) * v_stride + d;
+            const __m256 v0 = _mm256_loadu_ps(row);
+            const __m256 v1 = _mm256_loadu_ps(row + 8);
+            for (int i = 0; i < Rows; ++i) {
+                const __m256 s = _mm256_broadcast_ss(scores + static_cast<size_t>(i) * count + j);
+                lo[i] = attention_madd(lo[i], s, v0);
+                hi[i] = attention_madd(hi[i], s, v1);
+            }
+        }
+        for (int i = 0; i < Rows; ++i) {
+            float* dst = out + static_cast<size_t>(i) * out_stride + d;
+            _mm256_storeu_ps(dst, lo[i]);
+            _mm256_storeu_ps(dst + 8, hi[i]);
+        }
+        if (d + 16 == dim) break;
+    }
+}
+#endif
+
+bool stream_history(const ActorSpec& as, int frames, DType dtype) {
+#if defined(MIKIRI_AVX_ATTENTION) && !defined(__FMA__) && !defined(__FP_FAST_FMAF) && \
+    !(defined(_MSC_VER) && defined(__AVX2__))
+    return frames == 1 && dtype == DType::BF16 && as.temporal_head_dim % 16 == 0 &&
+           as.temporal_heads / as.temporal_kv_heads <= query_block &&
+           detail::x86_level() != detail::X86Level::baseline;
+#else
+    (void)as;
+    (void)frames;
+    (void)dtype;
+    return false;
+#endif
+}
+
+void attend_queries(int rows, const float* q, int q_stride, const float* keys, size_t pitch,
+                    const float* values, int v_stride, int count, int dim, float scale,
+                    float* scores, float* out, int out_stride) {
+    int i = 0;
+#if defined(MIKIRI_AVX_ATTENTION)
+    if (dim >= 8 && detail::x86_level() != detail::X86Level::baseline) {
+        for (; i <= rows - query_block; i += query_block) {
+            attention_tile<query_block>(q + static_cast<size_t>(i) * q_stride, q_stride, keys, pitch,
+                                        values, v_stride, count, dim, scale, scores,
+                                        out + static_cast<size_t>(i) * out_stride, out_stride);
+        }
+        if (i == rows) return;
+        const float* tail = q + static_cast<size_t>(i) * q_stride;
+        float* dst = out + static_cast<size_t>(i) * out_stride;
+        switch (rows - i) {
+            case 3: attention_tile<3>(tail, q_stride, keys, pitch, values, v_stride, count, dim,
+                                      scale, scores, dst, out_stride); break;
+            case 2: attention_tile<2>(tail, q_stride, keys, pitch, values, v_stride, count, dim,
+                                      scale, scores, dst, out_stride); break;
+            case 1: attention_tile<1>(tail, q_stride, keys, pitch, values, v_stride, count, dim,
+                                      scale, scores, dst, out_stride); break;
+        }
+        return;
+    }
+#endif
+    for (; i < rows; ++i) {
+        transposed_scores(q + static_cast<size_t>(i) * q_stride, keys, pitch, count, dim, scale, scores);
+        softmax_inplace(scores, count);
+        attention_values(scores, values, v_stride, count, dim, out + static_cast<size_t>(i) * out_stride);
+    }
+}
+
+int outcome_keys(const MikiriModel& model) {
+    const ActorSpec& as = model.actor();
+#if (!defined(__APPLE__) || !defined(__aarch64__)) && FLT_EVAL_METHOD == 0
+    const OutcomeSpec& os = model.outcome();
+    if (os.ffn_kind == "relu2" && os.width % 16 == 0 && os.ffn_width % 16 == 0 &&
+        as.temporal_q_dim() % 16 == 0 && as.spatial_dim() % 16 == 0) {
+        return as.tile_keys + 1;
+    }
+#endif
+    return as.keys;
+}
+
+void spatial_attention(const ActorSpec& as, int frames, int decoder_frames, int decoder_keys,
+                       bool need_actor, Workspace& ws) {
+    float* const norm_buf = aligned_data(ws.norm_buf);
+    float* const qkv_buf = aligned_data(ws.qkv_buf);
+    const int keys = as.keys;
+    const int heads = as.spatial_heads;
+    const int dim = as.spatial_head_dim;
+    const int width = as.spatial_dim();
+    const int stride = 3 * width;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
+    const int count = frames * heads;
+    float* transposed = ws.head_buf.data();
+    float* scores = ws.scores.data();
+    for (int idx = 0; idx < count; ++idx) {
+        const int bt = idx / heads;
+        const int h = idx % heads;
+        const size_t offset = static_cast<size_t>(bt) * keys * stride + h * dim;
+        const float* q = qkv_buf + offset;
+        const float* k = q + width;
+        const float* v = k + width;
+        transpose_keys<false>(k, stride, keys, dim, transposed, keys);
+        auto attend = [&](int rows, const float* query, int pitch, float* output) {
+            attend_queries(rows, query, pitch, transposed, keys, v, stride, keys, dim, scale, scores, output, width);
+        };
+        if (need_actor) attend(keys, q, stride, norm_buf + static_cast<size_t>(bt) * keys * width + h * dim);
+        if (bt >= frames - decoder_frames) {
+            const size_t row = static_cast<size_t>(bt - (frames - decoder_frames)) * decoder_keys * width + h * dim;
+            float* query = aligned_data(ws.out_q) + row;
+            attend(decoder_keys, query, width, query);
+        }
+    }
+}
+
+void embed_tokens(const TensorView& cell_table, const TensorView& key_table,
+                  const std::vector<float>& entry_inv_freq, const int16_t* cells, int frames,
+                  const ActorSpec& as, int keys, int D, float* out_rows, float* scratch) {
+    const int half = D / 2;
+    float* cos_buf = scratch;
+    float* sin_buf = scratch + half;
+    const float log_alpha = std::log(kAlpha);
+    for (int j = 0; j < half; ++j) {
+        const float angle = log_alpha * entry_inv_freq[j];
+        cos_buf[j] = std::cos(angle);
+        sin_buf[j] = std::sin(angle);
+    }
+    for (int bt = 0; bt < frames; ++bt) {
+        for (int i = 0; i < keys; ++i) {
+            const int k = i == keys - 1 ? as.keys - 1 : i;
+            const size_t row = static_cast<size_t>(bt) * as.keys + k;
+            float* dst = out_rows + (static_cast<size_t>(bt) * keys + i) * D;
+            std::memcpy(dst, key_table.f32() + static_cast<size_t>(k) * D, static_cast<size_t>(D) * sizeof(float));
+            const int16_t* ids = cells + row * as.slots;
+            for (int s = 0; s < as.slots; ++s) {
+                const int id = ids[s];
+                if (id == -1) continue;
+                if (id < 0 || id >= as.cell_vocab) {
+                    throw std::runtime_error("mikiri: cell token id out of vocabulary range");
+                }
+                const float* emb = cell_table.f32() + static_cast<size_t>(id) * D;
+                for (int d = 0; d < D; ++d) dst[d] += emb[d];
+            }
+            rotate_half_split_inplace(dst, cos_buf, sin_buf, D);
+        }
+    }
+}
+
+void action_readout(const ActorSpec& as, const float* rows, int keys, int width, int classes,
+                    const TensorView& tiles, const float* tile_bias,
+                    const TensorView& global, const float* global_bias,
+                    const uint8_t* mask, float masked, float* output) {
+    const int tile_actions = as.tile_keys * as.tile_families;
+    const float* state = rows + static_cast<size_t>(keys - 1) * width;
+#if !defined(__APPLE__) || !defined(__aarch64__)
+    if (width % 16 == 0) {
+        const int legal = static_cast<int>(std::count_if(mask, mask + as.actions, [](uint8_t x) { return x != 0; }));
+        if (legal * 8 <= as.actions) {
+            std::fill_n(output, static_cast<size_t>(as.actions) * classes, masked);
+            for (int a = 0; a < as.actions; ++a) {
+                if (!mask[a]) continue;
+                const bool tile = a < tile_actions;
+                const int first = (tile ? a % as.tile_families : a - tile_actions) * classes;
+                const float* x = tile ? rows + static_cast<size_t>(a / as.tile_families) * width : state;
+                const float* bias = tile ? tile_bias : global_bias;
+                detail::linear(1, classes, width, x, tile ? tiles : global, bias + first,
+                               output + static_cast<size_t>(a) * classes, false, first);
+            }
+            return;
+        }
+    }
+#endif
+    linear_f32(as.tile_keys, as.tile_families * classes, width, rows, tiles, tile_bias, output);
+    linear_f32(1, as.global_actions * classes, width, state, global, global_bias,
+               output + static_cast<size_t>(tile_actions) * classes);
+    for (int a = 0; a < as.actions; ++a) {
+        if (!mask[a]) std::fill_n(output + static_cast<size_t>(a) * classes, classes, masked);
+    }
+}
+
+bool readout_row(const ActorSpec& as, const uint8_t* masks, int row) {
+    const int key = row % as.keys;
+    const uint8_t* mask = masks + static_cast<size_t>(row / as.keys) * as.actions;
+    if (key < as.tile_keys) {
+        mask += key * as.tile_families;
+        return std::any_of(mask, mask + as.tile_families, [](uint8_t x) { return x != 0; });
+    }
+    if (key != as.keys - 1) return false;
+    mask += as.tile_keys * as.tile_families;
+    return std::any_of(mask, mask + as.global_actions, [](uint8_t x) { return x != 0; });
+}
+
+[[maybe_unused]] int compact_readout(const ActorSpec& as, const uint8_t* masks, int rows, float* x, float* attention) {
+    const int width = as.width;
+    const int dim = as.spatial_dim();
+    int kept = 0;
+    for (int r = 0; r < rows; ++r) {
+        if (!readout_row(as, masks, r)) continue;
+        if (r != kept) {
+            std::copy_n(x + static_cast<size_t>(r) * width, width, x + static_cast<size_t>(kept) * width);
+            std::copy_n(attention + static_cast<size_t>(r) * dim, dim, attention + static_cast<size_t>(kept) * dim);
+        }
+        ++kept;
+    }
+    return kept;
+}
+
+void actor_readout(const MikiriModel& model, const float* rows, int kept, const uint8_t* legal_masks,
+                   Workspace& ws, ForwardResult& out) {
+    float* const norm_buf = aligned_data(ws.norm_buf);
+    const ActorSpec& as = model.actor();
+    const int frames_total = out.batch * out.frames;
+    const int D = as.width;
+    const int K = as.keys;
+    const float eps = as.rms_eps;
+    const int total_rows = frames_total * K;
+    rms_norm_rows(rows, norm_buf, kept, D, eps);
+    const float* out_gain = model.actor_output_norm.f32();
+    for (int32_t r = 0; r < kept; ++r) {
+        float* y = norm_buf + static_cast<size_t>(r) * D;
+        for (int32_t d = 0; d < D; ++d) y[d] *= out_gain[d];
+    }
+
+    if (kept < total_rows) {
+        float* y = norm_buf;
+        for (int r = total_rows - 1; r >= kept; --r) {
+            if (readout_row(as, legal_masks, r)) {
+                --kept;
+                std::copy_n(y + static_cast<size_t>(kept) * D, D, y + static_cast<size_t>(r) * D);
+            }
+        }
+    }
+
+    const int32_t A = as.actions;
+    out.logits.resize(static_cast<size_t>(frames_total) * A);
+    out.probabilities.resize(static_cast<size_t>(frames_total) * A);
+
+    const float* tile_b = model.actor_readout_tile_b.f32();
+    const float* glob_b = model.actor_readout_global_b.f32();
+    for (int32_t bt = 0; bt < frames_total; ++bt) {
+        const float* frame_rows = norm_buf + static_cast<size_t>(bt) * K * D;
+        float* frame_logits = out.logits.data() + static_cast<size_t>(bt) * A;
+        const uint8_t* mask = legal_masks + static_cast<size_t>(bt) * A;
+        action_readout(as, frame_rows, K, D, 1, model.actor_readout_tile_w, tile_b,
+                       model.actor_readout_global_w, glob_b, mask, MASKED_LOGIT, frame_logits);
+        float* frame_probs = out.probabilities.data() + static_cast<size_t>(bt) * A;
+        float mx = -1.0e30f;
+        for (int32_t a = 0; a < A; ++a) {
+            if (mask[a] && frame_logits[a] > mx) mx = frame_logits[a];
+        }
+        float sum = 0.0f;
+        for (int32_t a = 0; a < A; ++a) {
+            if (mask[a]) {
+                float e = std::exp(frame_logits[a] - mx);
+                frame_probs[a] = e;
+                sum += e;
+            } else {
+                frame_probs[a] = 0.0f;
+            }
+        }
+        const float inv = 1.0f / sum;
+        for (int32_t a = 0; a < A; ++a) frame_probs[a] *= inv;
+    }
+}
+
+void outcome_readout(const MikiriModel& model, const uint8_t* legal_masks, Workspace& ws, ForwardResult& out) {
+    float* const norm_buf = aligned_data(ws.norm_buf);
+    const ActorSpec& as = model.actor();
+    const OutcomeSpec& os = model.outcome();
+    const RiichiSpec& rs = model.riichi();
+    const int frames_total = out.batch * out.frames;
+    const int D_o = os.width;
+    const int K = outcome_keys(model);
+    const float eps = as.rms_eps;
+    const int total_rows = frames_total * K;
+    rms_norm_rows(ws.out_rows.data(), norm_buf, total_rows, D_o, eps);
+    const float* gain = model.outcome_output_norm.f32();
+    for (int32_t r = 0; r < total_rows; ++r) {
+        float* y = norm_buf + static_cast<size_t>(r) * D_o;
+        for (int32_t d = 0; d < D_o; ++d) y[d] *= gain[d];
+    }
+
+    const int32_t C_e = os.ending_classes;
+    const int32_t A = as.actions;
+    const int32_t tile_keys = as.tile_keys;
+    const int32_t opp = os.opponents;
+    const int32_t d_cls = os.tile_danger_classes;
+    const int32_t ot = opp * d_cls;
+    const int32_t phys = rs.physical_tiles;
+
+    out.has_outcome = true;
+    out.ending_classes = C_e;
+    out.physical_tiles = phys;
+    out.opponents = opp;
+    out.tile_danger_classes = d_cls;
+    out.outcome_action_probs.resize(static_cast<size_t>(frames_total) * A * C_e);
+    out.outcome_value_probs.resize(static_cast<size_t>(frames_total) * os.value_bins);
+    out.outcome_temperature.resize(frames_total);
+    out.outcome_tile_danger.resize(static_cast<size_t>(frames_total) * phys * ot);
+
+    const float* tb = model.outcome_readout_tile_b.f32();
+    const float* gb = model.outcome_readout_global_b.f32();
+    const float* db = model.outcome_tile_danger_b.f32();
+
+    for (int32_t bt = 0; bt < frames_total; ++bt) {
+        const float* frame_rows = norm_buf + static_cast<size_t>(bt) * K * D_o;
+        const float* state = frame_rows + static_cast<size_t>(K - 1) * D_o;
+        float* value = out.outcome_value_probs.data() + static_cast<size_t>(bt) * os.value_bins;
+        linear_f32(1, os.value_bins, D_o, state, model.outcome_value_w, model.outcome_value_b.f32(), value, false);
+        softmax_inplace(value, os.value_bins);
+        float raw;
+        linear_f32(1, 1, D_o, state, model.outcome_temperature_w, model.outcome_temperature_b.f32(), &raw, false);
+        out.outcome_temperature[bt] = os.temperature_unit * std::exp(raw);
+        float* act_dst = out.outcome_action_probs.data() + static_cast<size_t>(bt) * A * C_e;
+        const uint8_t* mask = legal_masks + static_cast<size_t>(bt) * A;
+        action_readout(as, frame_rows, K, D_o, C_e, model.outcome_readout_tile_w, tb,
+                       model.outcome_readout_global_w, gb, mask, 0.0f, act_dst);
+        for (int32_t a = 0; a < A; ++a) {
+            if (mask[a]) softmax_inplace(act_dst + static_cast<size_t>(a) * C_e, C_e);
+        }
+
+        linear_f32(tile_keys, 2 * ot, D_o, frame_rows, model.outcome_tile_danger_w, db, ws.out_head.data(), false);
+        float* danger_dst = out.outcome_tile_danger.data() + static_cast<size_t>(bt) * phys * ot;
+        for (int32_t tk = 0; tk < tile_keys; ++tk) {
+            const float* src = ws.out_head.data() + static_cast<size_t>(tk) * (2 * ot);
+            float* dst = danger_dst + static_cast<size_t>(tk) * ot;
+            std::memcpy(dst, src, static_cast<size_t>(ot) * sizeof(float));
+            for (int32_t o = 0; o < opp; ++o) softmax_inplace(dst + static_cast<size_t>(o) * d_cls, d_cls);
+        }
+        for (size_t ri = 0; ri < rs.red_tile_rows.size(); ++ri) {
+            const int32_t row = rs.red_tile_rows[ri];
+            const float* src = ws.out_head.data() + static_cast<size_t>(row) * (2 * ot) + ot;
+            float* dst = danger_dst + static_cast<size_t>(tile_keys + static_cast<int32_t>(ri)) * ot;
+            std::memcpy(dst, src, static_cast<size_t>(ot) * sizeof(float));
+            for (int32_t o = 0; o < opp; ++o) softmax_inplace(dst + static_cast<size_t>(o) * d_cls, d_cls);
         }
     }
 }
@@ -237,6 +795,21 @@ RingHistory::RingHistory(const RingHistory& other)
         allocate_storage();
         std::memcpy(data_, other.data_, storage_bytes());
     }
+}
+
+RingHistory::RingHistory(RingHistory&& other) noexcept {
+    *this = std::move(other);
+}
+
+RingHistory& RingHistory::operator=(RingHistory&& other) noexcept {
+    if (this == &other) return *this;
+    spec_ = other.spec_;
+    dtype_ = other.dtype_;
+    identity_ = other.identity_;
+    owned_ = std::move(other.owned_);
+    data_ = std::exchange(other.data_, nullptr);
+    position_ = std::exchange(other.position_, 0);
+    return *this;
 }
 
 void RingHistory::allocate_storage() {
@@ -300,37 +873,36 @@ size_t RingHistory::byte_offset(int32_t layer, int32_t is_val, int32_t stream, i
               static_cast<size_t>(stream)) * cap + static_cast<size_t>(slot)) * slot_bytes());
 }
 
-void RingHistory::write_kv(int32_t layer, int32_t stream, int32_t slot, const float* k_vec, const float* v_vec) {
-    const int32_t hd = spec_.temporal_head_dim;
-    const size_t k_off = byte_offset(layer, 0, stream, slot);
-    const size_t v_off = byte_offset(layer, 1, stream, slot);
-    if (dtype_ == DType::BF16) {
-        for (int32_t d = 0; d < hd; ++d) {
-            const uint16_t k = f32_to_bf16_rne(k_vec[d]), v = f32_to_bf16_rne(v_vec[d]);
-            std::memcpy(data_ + k_off + d * sizeof(k), &k, sizeof(k));
-            std::memcpy(data_ + v_off + d * sizeof(v), &v, sizeof(v));
-        }
-    } else {
-        std::memcpy(data_ + k_off, k_vec, static_cast<size_t>(hd) * sizeof(float));
-        std::memcpy(data_ + v_off, v_vec, static_cast<size_t>(hd) * sizeof(float));
-    }
+void RingHistory::write_kv(int32_t layer, int32_t stream, int32_t slot, int32_t count,
+                           const uint8_t* keys, const uint8_t* values) {
+    const size_t bytes = count * slot_bytes();
+    std::memcpy(data_ + byte_offset(layer, 0, stream, slot), keys, bytes);
+    std::memcpy(data_ + byte_offset(layer, 1, stream, slot), values, bytes);
 }
 
-void RingHistory::read_kv(int32_t layer, int32_t stream, int32_t slot, float* k_out, float* v_out) const {
-    const int32_t hd = spec_.temporal_head_dim;
+void RingHistory::read_kv(int32_t layer, int32_t stream, int32_t slot, int32_t count,
+                          float* k_out, float* v_out, size_t pitch) const {
+    const size_t hd = static_cast<size_t>(count) * spec_.temporal_head_dim;
     const size_t k_off = byte_offset(layer, 0, stream, slot);
     const size_t v_off = byte_offset(layer, 1, stream, slot);
+    const int dim = spec_.temporal_head_dim;
+    const auto* keys = data_ + k_off;
+    const auto* values = data_ + v_off;
     if (dtype_ == DType::BF16) {
-        for (int32_t d = 0; d < hd; ++d) {
-            uint16_t k, v;
-            std::memcpy(&k, data_ + k_off + d * sizeof(k), sizeof(k));
-            std::memcpy(&v, data_ + v_off + d * sizeof(v), sizeof(v));
-            k_out[d] = bf16_to_f32(k);
-            v_out[d] = bf16_to_f32(v);
-        }
+        auto unpack = [hd](const uint8_t* src, float* dst) {
+            for (size_t d = 0; d < hd; ++d) {
+                uint16_t v;
+                std::memcpy(&v, src + d * sizeof(v), sizeof(v));
+                dst[d] = bf16_to_f32(v);
+            }
+        };
+        if (pitch) transpose_keys<true>(keys, dim, count, dim, k_out, pitch);
+        else unpack(keys, k_out);
+        unpack(values, v_out);
     } else {
-        std::memcpy(k_out, data_ + k_off, static_cast<size_t>(hd) * sizeof(float));
-        std::memcpy(v_out, data_ + v_off, static_cast<size_t>(hd) * sizeof(float));
+        if (pitch) transpose_keys<false>(keys, dim, count, dim, k_out, pitch);
+        else std::memcpy(k_out, keys, hd * sizeof(float));
+        std::memcpy(v_out, values, hd * sizeof(float));
     }
 }
 
@@ -393,56 +965,134 @@ void MikiriRunner::advance_batch(
 
 void MikiriRunner::temporal_attention(
     int32_t B, int32_t T, const RingHistory* const* rings, int32_t layer,
-    const float* queries, int32_t query_stride, const float* keys, const float* values, int32_t kv_stride,
-    float* output, Workspace& ws
+    int32_t first_actor, int32_t first_decoder, int32_t kv_only_rows, Workspace& ws
 ) const {
+    float* const norm_buf = aligned_data(ws.norm_buf);
+    float* const qkv_buf = aligned_data(ws.qkv_buf);
     const ActorSpec& as = model_->actor();
-    const int32_t dim = as.temporal_head_dim;
-    const int32_t group = as.temporal_heads / as.temporal_kv_heads;
+    const int decoder_keys = first_decoder < T ? outcome_keys(*model_) : as.keys;
+    const int dim = as.temporal_head_dim;
+    const int group = as.temporal_heads / as.temporal_kv_heads;
+    const int q_dim = as.temporal_q_dim();
+    const int kv_dim = as.temporal_kv_dim();
+    const int stride = q_dim + 2 * kv_dim;
     const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
-    for (int32_t b = 0; b < B; ++b) {
+    const int streams = as.kv_streams();
+    const int count = B * streams;
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA) || defined(__FP_FAST_FMAF) || \
+    (defined(_MSC_VER) && defined(__AVX2__)) || (!defined(MIKIRI_AVX_ATTENTION) && !defined(__wasm__))
+    const bool reuse_keys = T >= 8;
+#else
+    const size_t queries = static_cast<size_t>(T - first_actor) + (T - first_decoder);
+    bool reuse_keys = queries >= 8 || (queries * group >= 3 && dim >= 16);
+#if defined(MIKIRI_AVX_ATTENTION)
+    if (dim >= 8 && detail::x86_level() != detail::X86Level::baseline) reuse_keys = true;
+#endif
+#endif
+    float* keys = aligned_data(ws.temp_k);
+    float* values = aligned_data(ws.temp_v);
+    float* scores = ws.scores.data();
+#if defined(MIKIRI_AVX_ATTENTION)
+    const bool stream_ring = stream_history(as, T, model_->matrix_dtype());
+#endif
+    const int first_key = std::max(0, first_actor - as.ring_capacity());
+    const int history_needed = std::max(0, as.ring_capacity() - first_actor);
+    for (int idx = 0; idx < count; ++idx) {
+        const int b = idx / streams;
+        const int stream = idx % streams;
+        const int k = stream / as.temporal_kv_heads;
+        const int m = stream % as.temporal_kv_heads;
+        const int dk = k == as.keys - 1 ? decoder_keys - 1 : k;
+        const bool decode = k < decoder_keys - 1 || k == as.keys - 1;
         const RingHistory& ring = *rings[b];
-        const int32_t previous = ring.valid_length();
-        const size_t span = static_cast<size_t>(previous) + T;
-        // Amortize the transpose across queries in a chunk.
-        const bool transpose = T >= 8 && span >= score_block && as.window >= score_block;
-        if (transpose) ws.head_buf.resize(span * dim);
-        for (int32_t k = 0; k < as.keys; ++k) {
-            for (int32_t m = 0; m < as.temporal_kv_heads; ++m) {
-                // Expand each stream once in chronological order. Query t sees only
-                // the last window ending at previous + t, even when T exceeds it.
-                const int32_t stream = k * as.temporal_kv_heads + m;
-                for (int32_t i = 0; i < previous; ++i) {
-                    const int32_t slot = static_cast<int32_t>((ring.position() - previous + i) % as.ring_capacity());
-                    const size_t offset = static_cast<size_t>(i) * dim;
-                    ring.read_kv(layer, stream, slot, ws.temp_k.data() + offset, ws.temp_v.data() + offset);
+        const int previous = std::min(ring.valid_length(), history_needed);
+#if defined(MIKIRI_AVX_ATTENTION)
+        if (stream_ring && previous) {
+            const size_t row = static_cast<size_t>(b) * as.keys + k;
+            const float* current = qkv_buf + row * stride + q_dim + m * dim;
+            auto* tmp = reinterpret_cast<uint8_t*>(keys);
+            for (int d = 0; d < dim; ++d) {
+                std::memcpy(tmp + static_cast<size_t>(d) * 2, reinterpret_cast<const uint8_t*>(current + d) + 2, 2);
+            }
+            const int cap = as.ring_capacity();
+            const HistoryView history{
+                ring.data_ + ring.byte_offset(layer, 0, stream, 0),
+                ring.data_ + ring.byte_offset(layer, 1, stream, 0),
+                current + kv_dim, tmp, static_cast<int>((ring.position() - previous) % cap), cap, previous + 1, dim,
+            };
+            const int offset = m * group * dim;
+            const float* query = qkv_buf + row * stride + offset;
+            float* dst = norm_buf + row * q_dim + offset;
+            const auto run = [&](auto size) {
+                constexpr int heads = decltype(size)::value;
+                if (first_decoder == 0 && decode) {
+                    const size_t dec = static_cast<size_t>(b) * decoder_keys + dk;
+                    float* decoder = aligned_data(ws.out_q) + dec * q_dim + offset;
+                    stream_attention<heads, true>(history, query, dst, decoder, scale, scores);
+                } else {
+                    stream_attention<heads, false>(history, query, dst, nullptr, scale, scores);
                 }
-                for (int32_t t = 0; t < T; ++t) {
-                    const size_t row = (static_cast<size_t>(b) * T + t) * as.keys + k;
-                    const size_t src = row * kv_stride + static_cast<size_t>(m) * dim;
-                    const size_t dst = (static_cast<size_t>(previous) + t) * dim;
-                    std::memcpy(ws.temp_k.data() + dst, keys + src, dim * sizeof(float));
-                    std::memcpy(ws.temp_v.data() + dst, values + src, dim * sizeof(float));
+            };
+            switch (group) {
+                case 1: run(std::integral_constant<int, 1>{}); break;
+                case 2: run(std::integral_constant<int, 2>{}); break;
+                case 3: run(std::integral_constant<int, 3>{}); break;
+                case 4: run(std::integral_constant<int, 4>{}); break;
+            }
+            continue;
+        }
+#endif
+        const size_t span = static_cast<size_t>(previous) + (T - first_key);
+        const bool transpose = reuse_keys && span >= score_block && as.window >= score_block;
+        float* transposed = transpose ? aligned_data(ws.head_buf) : nullptr;
+        const bool direct = transpose && static_cast<size_t>(previous) + (first_actor - first_key) + 1 >= score_block;
+        const size_t pitch = direct ? span : 0;
+        if (previous) {
+            const int start = static_cast<int>((ring.position() - previous) % as.ring_capacity());
+            const int n = std::min(previous, as.ring_capacity() - start);
+            ring.read_kv(layer, stream, start, n, direct ? transposed : keys, values, pitch);
+            if (n < previous) {
+                const size_t off = static_cast<size_t>(n) * dim;
+                ring.read_kv(layer, stream, 0, previous - n, direct ? transposed + n : keys + off,
+                             values + off, pitch);
+            }
+        }
+        const size_t row0 = static_cast<size_t>(b) * T * as.keys + k;
+        for (int t = first_key; t < T; ++t) {
+            const size_t row = row0 + static_cast<size_t>(t) * as.keys;
+            const size_t key = row < static_cast<size_t>(kv_only_rows) ? row * (2 * kv_dim) : row * stride + q_dim;
+            const float* src = qkv_buf + key + m * dim;
+            const size_t dst = (static_cast<size_t>(previous) + (t - first_key)) * dim;
+            std::memcpy(keys + dst, src, dim * sizeof(float));
+            std::memcpy(values + dst, src + kv_dim, dim * sizeof(float));
+        }
+        if (transpose) {
+            const size_t begin = direct ? previous : 0;
+            transpose_keys<false>(keys + begin * dim, dim, span - begin, dim, transposed + begin, span);
+        }
+        for (int t = first_actor; t < T; ++t) {
+            const size_t end = static_cast<size_t>(previous) + (t - first_key) + 1;
+            const int length = static_cast<int>(std::min<size_t>(end, as.window));
+            const size_t begin = (end - length) * dim;
+            auto attend = [&](const float* query, float* out) {
+                const int offset = m * group * dim;
+                if (transpose && length >= score_block) {
+                    attend_queries(group, query + offset, dim, transposed + (end - length), span,
+                                   values + begin, dim, length, dim, scale, scores, out + offset, dim);
+                    return;
                 }
-                if (transpose) transpose_keys(ws.temp_k.data(), dim, span, dim, ws.head_buf.data());
-                for (int32_t t = 0; t < T; ++t) {
-                    const size_t row = (static_cast<size_t>(b) * T + t) * as.keys + k;
-                    const size_t end = static_cast<size_t>(previous) + t + 1;
-                    const int32_t length = static_cast<int32_t>(std::min<size_t>(end, as.window));
-                    const size_t begin = (end - length) * dim;
-                    for (int32_t h = m * group; h < (m + 1) * group; ++h) {
-                        const float* q = queries + row * query_stride + static_cast<size_t>(h) * dim;
-                        if (transpose && length >= score_block) {
-                            transposed_scores(q, ws.head_buf.data() + (end - length), span, length,
-                                              dim, scale, ws.scores.data());
-                        } else {
-                            temporal_scores(q, ws.temp_k.data() + begin, length, dim, scale, ws.scores.data());
-                        }
-                        softmax_inplace(ws.scores.data(), length);
-                        float* out = output + row * as.temporal_q_dim() + static_cast<size_t>(h) * dim;
-                        attention_values(ws.scores.data(), ws.temp_v.data() + begin, dim, length, dim, out);
-                    }
+                for (int h = m * group; h < (m + 1) * group; ++h) {
+                    temporal_scores(query + h * dim, keys + begin, length, dim, scale, scores);
+                    softmax_inplace(scores, length);
+                    attention_values(scores, values + begin, dim, length, dim, out + h * dim);
                 }
+            };
+            const size_t row = row0 + static_cast<size_t>(t) * as.keys;
+            attend(qkv_buf + row * stride, norm_buf + (row - first_actor * as.keys) * q_dim);
+            if (t >= first_decoder && decode) {
+                const size_t dec = (static_cast<size_t>(b) * T + t - first_decoder) * decoder_keys + dk;
+                float* query = aligned_data(ws.out_q) + dec * q_dim;
+                attend(query, query);
             }
         }
     }
@@ -457,9 +1107,15 @@ void MikiriRunner::run_batch_impl(
     int32_t T,
     bool with_outcome,
     Workspace& ws,
-    ForwardResult& out
+    ForwardResult& out,
+    bool last_only
 ) const {
+    if (last_only && B != 1) throw std::runtime_error("mikiri: session requires a single ring");
     if (B <= 0 || T <= 0) throw std::runtime_error("mikiri: batch and frames must be positive");
+    if (!cells || !legal_masks) throw std::runtime_error("mikiri: null cells or legal masks");
+#if defined(__APPLE__) && defined(__aarch64__) && (!defined(MIKIRI_ACCELERATE) || MIKIRI_ACCELERATE)
+    last_only = false;
+#endif
     if (with_outcome && !model_->has_outcome()) {
         throw std::runtime_error("mikiri: with_outcome=true requested on an actor-only model");
     }
@@ -482,483 +1138,315 @@ void MikiriRunner::run_batch_impl(
     const int32_t s_qkv_dim = 3 * s_dim;
     const int32_t ffn_dim = as.ffn_width;
     const float eps = as.rms_eps;
+    constexpr auto max_rows = std::numeric_limits<int32_t>::max();
+    if (T > max_rows / B / std::max(K, s_heads) || B > max_rows / as.kv_streams()) {
+        throw std::runtime_error("mikiri: batch has too many rows");
+    }
     const int32_t frames_total = B * T;
     const int32_t total_rows = frames_total * K;
+    const int32_t results = last_only ? 1 : frames_total;
+    const int32_t result_rows = results * K;
+    const int32_t first_result = frames_total - results;
+    const size_t row_offset = static_cast<size_t>(first_result) * K;
+    const uint8_t* masks = legal_masks + static_cast<size_t>(first_result) * as.actions;
+    const bool idle = last_only && masks[as.actions - 1];
+    const OutcomeSpec& os = model_->outcome();
+    const int32_t D_o = os.width;
+    const int32_t F_o = os.ffn_width;
+    const int K_o = with_outcome ? outcome_keys(*model_) : K;
+    const int decoder_rows = results * K_o;
 
-    for (int32_t b = 0; b < B; ++b) {
+    bool any_write = false;
+    for (int b = 0; b < B; ++b) {
         if (!read_rings[b]) throw std::runtime_error("mikiri: null read ring");
         if (read_rings[b]->identity() != model_->identity()) {
             throw std::runtime_error("mikiri: ring belongs to a different model");
         }
+        const bool write = write_rings && write_rings[b];
+        const int64_t remaining = std::numeric_limits<int64_t>::max() - read_rings[b]->position();
+        if (remaining < frames_total) {
+            int64_t steps = write ? T : T - 1;
+            if (write) {
+                for (int i = 0; i < b; ++i) if (write_rings[i] == write_rings[b]) steps += T;
+            }
+            if (remaining < steps) throw std::runtime_error("mikiri: ring position overflow");
+        }
+        any_write |= write;
+    }
+    for (int bt = 0; bt < frames_total; ++bt) {
+        const uint8_t* mask = legal_masks + static_cast<size_t>(bt) * as.actions;
+        if (std::none_of(mask, mask + as.actions, [](uint8_t x) { return x != 0; })) {
+            throw std::runtime_error("mikiri: legal mask has no legal action");
+        }
+    }
+    if (any_write && ring_cap) {
+        for (int b = 0; b < B; ++b) {
+            if (write_rings[b] && !write_rings[b]->data_) write_rings[b]->allocate_storage();
+        }
     }
 
-    // Allocate/resize reusable workspace.
+    const bool stream_ring = stream_history(as, T, model_->matrix_dtype());
+    const size_t stream_elements = (stream_ring ? 1 : static_cast<size_t>(ring_cap) + T) * t_hd;
+    const int score_rows = stream_ring && with_outcome
+        ? std::max(query_block, 2 * (t_heads / t_kv)) : query_block;
+    const size_t spatial_elements = static_cast<size_t>(K) * s_hd;
     ws.rows.resize(static_cast<size_t>(total_rows) * D);
-    ws.norm_buf.resize(static_cast<size_t>(total_rows) * D);
-    const int32_t max_qkv = std::max(t_qkv_dim, s_qkv_dim);
-    ws.qkv_buf.resize(static_cast<size_t>(total_rows) * max_qkv);
-    ws.attn_out.resize(static_cast<size_t>(total_rows) * std::max(t_q_dim, s_dim));
-    ws.ffn_buf.resize(static_cast<size_t>(total_rows) * ffn_dim);
-    const size_t stream_elements = (static_cast<size_t>(ring_cap) + T) * t_hd;
-    ws.temp_k.resize(stream_elements);
-    ws.temp_v.resize(stream_elements);
-    ws.scores.resize(static_cast<size_t>(std::max(W, K)));
+    const size_t norm_size = static_cast<size_t>(total_rows) * std::max({D, t_q_dim, s_dim});
+    const size_t hidden_size = static_cast<size_t>(total_rows) * std::max({ffn_dim, t_qkv_dim, s_qkv_dim});
+    const size_t decoder_size = with_outcome ? static_cast<size_t>(decoder_rows) : 0;
+    const size_t decoder_ffn = decoder_size * F_o * (os.ffn_kind == "swiglu" ? 2 : 1);
+    ws.norm_buf.resize(std::max(norm_size, decoder_size * D_o) + scratch_padding);
+    ws.qkv_buf.resize(std::max(hidden_size, decoder_ffn) + scratch_padding);
+    ws.temp_k.resize(stream_elements + scratch_padding);
+    ws.temp_v.resize(stream_elements + scratch_padding);
+    ws.scores.resize(static_cast<size_t>(score_rows) * std::max(W, K));
+    ws.head_buf.resize(std::max<size_t>(std::max(D, D_o), std::max(stream_elements + scratch_padding, spatial_elements)));
 
-    bool any_write = false;
-    if (write_rings != nullptr) {
-        for (int32_t b = 0; b < B; ++b) {
-            if (!write_rings[b]) continue;
-            any_write = true;
-            if (ring_cap && !write_rings[b]->data_) write_rings[b]->allocate_storage();
-        }
-    }
-    const bool need_temporal_tap = with_outcome || (any_write && ring_cap > 0);
-    if (need_temporal_tap) {
-        const size_t t_tap = static_cast<size_t>(L) * B * T * K * t_kv * t_hd;
-        ws.tap_temporal_k.resize(t_tap);
-        ws.tap_temporal_v.resize(t_tap);
-    }
+    const int live = any_write ? std::min(T, ring_cap) : 0;
+    const bool bf16 = model_->matrix_dtype() == DType::BF16;
+    const size_t slot_bytes = read_rings[0]->slot_bytes();
+    const size_t chunk_bytes = live * slot_bytes;
+    const int streams = as.kv_streams();
+    const size_t staging = static_cast<size_t>(L) * B * streams * (chunk_bytes / sizeof(float));
+    ws.tap_temporal_k.resize(staging);
+    ws.tap_temporal_v.resize(staging);
+    auto* staged_k = reinterpret_cast<uint8_t*>(ws.tap_temporal_k.data());
+    auto* staged_v = reinterpret_cast<uint8_t*>(ws.tap_temporal_v.data());
+
+    embed_tokens(model_->actor_embed_cell, model_->actor_embed_key, model_->actor_entry_inv_freq,
+                 cells, frames_total, as, K, D, ws.rows.data(), ws.head_buf.data());
     if (with_outcome) {
-        const size_t s_tap = static_cast<size_t>(L) * B * T * K * s_heads * s_hd;
-        ws.tap_spatial_k.resize(s_tap);
-        ws.tap_spatial_v.resize(s_tap);
+        ws.out_rows.resize(decoder_size * D_o);
+        ws.out_q.resize(decoder_size * std::max(t_q_dim, s_dim) + scratch_padding);
+        embed_tokens(model_->outcome_embed_cell, model_->outcome_embed_key, model_->outcome_entry_inv_freq,
+                     cells + row_offset * as.slots, results, as, K_o, D_o, ws.out_rows.data(), ws.head_buf.data());
     }
 
-    // 1. Embed cells + key identities + alpha rotation.
-    embed_tokens(
-        model_->actor_embed_cell, model_->actor_embed_key, model_->actor_entry_inv_freq,
-        cells, B, T, K, as.slots, as.cell_vocab, D, ws.rows.data()
-    );
+    float* const norm_buf = aligned_data(ws.norm_buf);
+    float* const qkv_buf = aligned_data(ws.qkv_buf);
+    float* const out_q = with_outcome ? aligned_data(ws.out_q) : nullptr;
 
-    // Precompute temporal RoPE cos/sin per (b, t).
-    const int32_t t_half = t_hd / 2;
-    std::vector<float> rope_cos(static_cast<size_t>(B) * T * t_half);
-    std::vector<float> rope_sin(static_cast<size_t>(B) * T * t_half);
-    for (int32_t b = 0; b < B; ++b) {
-        const int64_t base_pos = read_rings[b]->position();
-        for (int32_t t = 0; t < T; ++t) {
-            const float pos = static_cast<float>(base_pos + t);
-            float* c_dst = rope_cos.data() + (static_cast<size_t>(b) * T + t) * t_half;
-            float* s_dst = rope_sin.data() + (static_cast<size_t>(b) * T + t) * t_half;
-            for (int32_t j = 0; j < t_half; ++j) {
-                const float angle = pos * model_->temporal_rope_inv_freq[static_cast<size_t>(j)];
-                c_dst[j] = std::cos(angle);
-                s_dst[j] = std::sin(angle);
+    const int half = t_hd / 2;
+    const size_t danger = with_outcome ? static_cast<size_t>(as.tile_keys) * 2 * os.opponents * os.tile_danger_classes : 0;
+    ws.out_head.resize(std::max(static_cast<size_t>(frames_total) * t_hd, danger));
+    for (int b = 0; b < B; ++b) {
+        for (int t = 0; t < T; ++t) {
+            const float pos = static_cast<float>(read_rings[b]->position() + t);
+            float* cs = ws.out_head.data() + (static_cast<size_t>(b) * T + t) * t_hd;
+            for (int j = 0; j < half; ++j) {
+                const float angle = pos * model_->temporal_rope_inv_freq[j];
+                cs[j] = std::cos(angle);
+                cs[j + half] = std::sin(angle);
             }
         }
     }
 
-    const float s_scale = 1.0f / std::sqrt(static_cast<float>(s_hd));
-
-    auto run_spatial_sublayer = [&](
-        int32_t layer,
-        const TensorView& qkv_w,
-        const TensorView& q_norm_w,
-        const TensorView& k_norm_w,
-        const TensorView& out_w,
-        bool tap_for_outcome
-    ) {
-        rms_norm_rows(ws.rows.data(), ws.norm_buf.data(), total_rows, D, eps);
-        linear_f32(total_rows, s_qkv_dim, D, ws.norm_buf.data(), qkv_w, nullptr, ws.qkv_buf.data(), false);
-
-        const float* s_qn = q_norm_w.f32();
-        const float* s_kn = k_norm_w.f32();
-        for (int32_t r = 0; r < total_rows; ++r) {
-            float* sqkv = ws.qkv_buf.data() + static_cast<size_t>(r) * s_qkv_dim;
-            for (int32_t h = 0; h < s_heads; ++h) {
-                rms_norm_inplace_with_gain(sqkv + static_cast<size_t>(h) * s_hd, s_qn, s_hd, eps);
-                rms_norm_inplace_with_gain(sqkv + s_dim + static_cast<size_t>(h) * s_hd, s_kn, s_hd, eps);
+    const int peel = static_cast<int>((4 - row_offset % 4) % 4);
+    auto project = [&](int rows, int n, int k, const float* x, const TensorView& w, float* y,
+                       bool add = false, const float* bias = nullptr, float* relu_scratch = nullptr) {
+        if (peel && rows == result_rows && (k % 16 || (add && bias))) {
+            const size_t tile_size = static_cast<size_t>(4) * n;
+            const size_t needed = tile_size + static_cast<size_t>(4) * k;
+            if (ws.head_buf.size() < needed) ws.head_buf.resize(needed);
+            float* tmp = ws.head_buf.data();
+            float* padded = tmp + tile_size;
+            const size_t skip = static_cast<size_t>(4 - peel);
+            std::fill_n(padded, skip * k, 0.0f);
+            std::copy_n(x, static_cast<size_t>(peel) * k, padded + skip * k);
+            if (add) {
+                std::fill_n(tmp, skip * n, 0.0f);
+                std::copy_n(y, static_cast<size_t>(peel) * n, tmp + skip * n);
             }
+            linear_f32(4, n, k, padded, w, bias, tmp, add);
+            std::copy_n(tmp + skip * n, static_cast<size_t>(peel) * n, y);
+            x += static_cast<size_t>(peel) * k;
+            y += static_cast<size_t>(peel) * n;
+            rows -= peel;
         }
-
-        if (tap_for_outcome) {
-            const size_t layer_base = static_cast<size_t>(layer) * B * T * K * s_dim;
-            for (int32_t r = 0; r < total_rows; ++r) {
-                const float* sqkv = ws.qkv_buf.data() + static_cast<size_t>(r) * s_qkv_dim;
-                const size_t dst = layer_base + static_cast<size_t>(r) * s_dim;
-                std::memcpy(ws.tap_spatial_k.data() + dst, sqkv + s_dim, static_cast<size_t>(s_dim) * sizeof(float));
-                std::memcpy(ws.tap_spatial_v.data() + dst, sqkv + 2 * s_dim, static_cast<size_t>(s_dim) * sizeof(float));
-            }
-        }
-
-        const float* q = ws.qkv_buf.data();
-        spatial_attention(frames_total, K, s_heads, s_hd, s_scale, q, q + s_dim, q + 2 * s_dim,
-                          s_qkv_dim, ws.attn_out.data(), ws);
-
-        linear_f32(total_rows, D, s_dim, ws.attn_out.data(), out_w, nullptr, ws.rows.data(), true);
+        detail::linear(rows, n, k, x, w, bias, y, add, -1, relu_scratch);
+    };
+    auto relu2_ffn = [&](int rows, int width, int ffn, float* x, float* norm, float* h,
+                         const TensorView& up, const TensorView& down) {
+        rms_norm_rows(x, norm, rows, width, eps);
+        project(rows, ffn, width, norm, up, h);
+        relu_squared(h, static_cast<size_t>(rows) * ffn);
+        project(rows, width, ffn, h, down, x, true, nullptr, norm);
+    };
+    auto actor_ffn = [&](float* x, int rows, const TensorView& up, const TensorView& down) {
+        relu2_ffn(rows, D, ffn_dim, x, norm_buf, qkv_buf, up, down);
     };
 
-    auto run_relu2_ffn = [&](const TensorView& up_w, const TensorView& down_w) {
-        rms_norm_rows(ws.rows.data(), ws.norm_buf.data(), total_rows, D, eps);
-        linear_f32(total_rows, ffn_dim, D, ws.norm_buf.data(), up_w, nullptr, ws.ffn_buf.data(), false);
-        relu_squared(ws.ffn_buf.data(), static_cast<size_t>(total_rows) * ffn_dim);
-        linear_f32(total_rows, D, ffn_dim, ws.ffn_buf.data(), down_w, nullptr, ws.rows.data(), true);
+    int readout_rows = result_rows;
+    auto spatial = [&](float* x, int frames, const TensorView& qkv_w, const TensorView& q_norm,
+                       const TensorView& k_norm, const TensorView& out_w, int decoder_frames, bool final = false) {
+        const bool need_actor = !final || !idle;
+        const int rows = frames * K;
+        rms_norm_rows(x, norm_buf, rows, D, eps);
+        project(rows, s_qkv_dim, D, norm_buf, qkv_w, qkv_buf);
+        for (int r = 0; r < rows; ++r) {
+            float* q = qkv_buf + static_cast<size_t>(r) * s_qkv_dim;
+            for (int h = 0; h < s_heads; ++h) {
+                if (need_actor) rms_norm_inplace_with_gain(q + h * s_hd, q_norm.f32(), s_hd, eps);
+                rms_norm_inplace_with_gain(q + s_dim + h * s_hd, k_norm.f32(), s_hd, eps);
+            }
+        }
+        spatial_attention(as, frames, decoder_frames, K_o, need_actor, ws);
+        if (!need_actor) return;
+#if !defined(__APPLE__) || !defined(__aarch64__)
+        if (final && D % 16 == 0 && ffn_dim % 16 == 0 && s_dim % 16 == 0) {
+            readout_rows = compact_readout(as, masks, rows, x, norm_buf);
+        }
+#endif
+        project(final ? readout_rows : rows, D, s_dim, norm_buf, out_w, x, true);
     };
 
-    // 2. Symmetric 6-sublayer transformer blocks.
-    for (int32_t layer = 0; layer < L; ++layer) {
-        const ActorBlockWeights& blk = model_->actor_blocks[static_cast<size_t>(layer)];
+    auto decoder_query = [&](const TensorView& weight, const TensorView& gain, bool temporal) {
+        const int dim = temporal ? t_hd : s_hd;
+        const int width = temporal ? t_q_dim : s_dim;
+        rms_norm_rows(ws.out_rows.data(), norm_buf, decoder_rows, D_o, eps);
+        project(decoder_rows, width, D_o, norm_buf, weight, out_q);
+        if (!temporal && !os.qk_norm) return;
+        for (int r = 0; r < decoder_rows; ++r) {
+            const float* cs = ws.out_head.data() + static_cast<size_t>(first_result + r / K_o) * t_hd;
+            float* q = out_q + static_cast<size_t>(r) * width;
+            for (int h = 0; h < width; h += dim) {
+                if (os.qk_norm) rms_norm_inplace_with_gain(q + h, gain.f32(), dim, eps);
+                if (temporal) rotate_half_split_inplace(q + h, cs, cs + half, dim);
+            }
+        }
+    };
 
-        // --- Pre-Spatial MHA + Pre-FFN ---
-        run_spatial_sublayer(layer, blk.pre_spatial_qkv, blk.pre_spatial_q_norm, blk.pre_spatial_k_norm, blk.pre_spatial_output, false);
-        run_relu2_ffn(blk.pre_ffn_up, blk.pre_ffn_down);
+    for (int layer = 0; layer < L; ++layer) {
+        const ActorBlockWeights& blk = model_->actor_blocks[layer];
+        const OutcomeBlockWeights* dec = with_outcome ? &model_->outcome_blocks[layer] : nullptr;
+        float* x = ws.rows.data();
+        spatial(x, frames_total, blk.pre_spatial_qkv, blk.pre_spatial_q_norm, blk.pre_spatial_k_norm,
+                blk.pre_spatial_output, 0);
+        actor_ffn(x, total_rows, blk.pre_ffn_up, blk.pre_ffn_down);
 
-        // --- Temporal GQA ---
-        rms_norm_rows(ws.rows.data(), ws.norm_buf.data(), total_rows, D, eps);
-        linear_f32(total_rows, t_qkv_dim, D, ws.norm_buf.data(), blk.temporal_qkv, nullptr, ws.qkv_buf.data(), false);
-
-        // Apply per-head FP32 QK-Norm + temporal RoPE in-place on ws.qkv_buf.
-        const float* t_qn = blk.temporal_q_norm.f32();
-        const float* t_kn = blk.temporal_k_norm.f32();
-        for (int32_t b = 0; b < B; ++b) {
-            for (int32_t t = 0; t < T; ++t) {
-                const float* c_buf = rope_cos.data() + (static_cast<size_t>(b) * T + t) * t_half;
-                const float* s_buf = rope_sin.data() + (static_cast<size_t>(b) * T + t) * t_half;
-                for (int32_t k = 0; k < K; ++k) {
-                    const size_t row_idx = (static_cast<size_t>(b) * T + t) * K + k;
-                    float* qkv = ws.qkv_buf.data() + row_idx * t_qkv_dim;
-                    float* q_base = qkv;
-                    float* k_base = qkv + t_q_dim;
-                    for (int32_t h = 0; h < t_heads; ++h) {
-                        float* qh = q_base + static_cast<size_t>(h) * t_hd;
-                        rms_norm_inplace_with_gain(qh, t_qn, t_hd, eps);
-                        rotate_half_split_inplace(qh, c_buf, s_buf, t_hd);
+        const bool last_layer = layer + 1 == L;
+        const int first_query = last_layer ? first_result : 0;
+        const bool history_only = idle && !dec && last_layer;
+        rms_norm_rows(x, norm_buf, total_rows, D, eps);
+        const int kv_only_rows = D % 16 == 0 && t_q_dim % 4 == 0
+            ? (history_only ? total_rows : first_query * K) : 0;
+        if (kv_only_rows) {
+            detail::linear(kv_only_rows, 2 * t_kv_dim, D, norm_buf, blk.temporal_qkv,
+                           nullptr, qkv_buf, false, t_q_dim);
+        }
+        if (kv_only_rows < total_rows) {
+            project(total_rows - kv_only_rows, t_qkv_dim, D, norm_buf + static_cast<size_t>(kv_only_rows) * D,
+                    blk.temporal_qkv, qkv_buf + static_cast<size_t>(kv_only_rows) * t_qkv_dim);
+        }
+        for (int bt = 0; bt < frames_total; ++bt) {
+            const float* cs = ws.out_head.data() + static_cast<size_t>(bt) * t_hd;
+            const int kept = bt % T - (T - live);
+            const size_t batch_start = (static_cast<size_t>(layer) * B + bt / T) * streams;
+            for (int k = 0; k < K; ++k) {
+                const size_t row = static_cast<size_t>(bt) * K + k;
+                float* q = qkv_buf + row * t_qkv_dim;
+                float* key = row < static_cast<size_t>(kv_only_rows)
+                    ? qkv_buf + row * (2 * t_kv_dim) : q + t_q_dim;
+                if (!history_only && bt >= first_query) {
+                    for (int h = 0; h < t_heads; ++h) {
+                        rms_norm_inplace_with_gain(q + h * t_hd, blk.temporal_q_norm.f32(), t_hd, eps);
+                        rotate_half_split_inplace(q + h * t_hd, cs, cs + half, t_hd);
                     }
-                    for (int32_t m = 0; m < t_kv; ++m) {
-                        float* km = k_base + static_cast<size_t>(m) * t_hd;
-                        rms_norm_inplace_with_gain(km, t_kn, t_hd, eps);
-                        rotate_half_split_inplace(km, c_buf, s_buf, t_hd);
-                    }
-                    // Attention and decoder taps must see the same K/V as a later
-                    // call reading this row from the ring. Q remains FP32.
-                    if (read_rings[b]->dtype() == DType::BF16) {
-                        for (int32_t d = 0; d < 2 * t_kv_dim; ++d) {
-                            k_base[d] = bf16_to_f32(f32_to_bf16_rne(k_base[d]));
-                        }
+                }
+                for (int h = 0; h < t_kv; ++h) {
+                    rms_norm_inplace_with_gain(key + h * t_hd, blk.temporal_k_norm.f32(), t_hd, eps);
+                    rotate_half_split_inplace(key + h * t_hd, cs, cs + half, t_hd);
+                }
+                if (kept < 0) {
+                    if (bf16) round_bf16(key, 2 * t_kv_dim);
+                    continue;
+                }
+                for (int h = 0; h < t_kv; ++h) {
+                    const size_t stream = batch_start + k * t_kv + h;
+                    const size_t offset = stream * chunk_bytes + kept * slot_bytes;
+                    float* kh = key + h * t_hd;
+                    float* vh = kh + t_kv_dim;
+                    if (bf16) {
+                        round_bf16(kh, t_hd, staged_k + offset);
+                        round_bf16(vh, t_hd, staged_v + offset);
+                    } else {
+                        std::memcpy(staged_k + offset, kh, slot_bytes);
+                        std::memcpy(staged_v + offset, vh, slot_bytes);
                     }
                 }
             }
         }
+        if (history_only) break;
 
-        // Capture temporal KV taps for outcome decoder and/or atomic post-forward ring commit.
-        if (need_temporal_tap) {
-            const size_t layer_base = static_cast<size_t>(layer) * B * T * K * t_kv * t_hd;
-            for (int32_t r = 0; r < total_rows; ++r) {
-                const float* qkv = ws.qkv_buf.data() + static_cast<size_t>(r) * t_qkv_dim;
-                const size_t dst = layer_base + static_cast<size_t>(r) * t_kv_dim;
-                std::memcpy(ws.tap_temporal_k.data() + dst, qkv + t_q_dim, static_cast<size_t>(t_kv_dim) * sizeof(float));
-                std::memcpy(ws.tap_temporal_v.data() + dst, qkv + t_q_dim + t_kv_dim, static_cast<size_t>(t_kv_dim) * sizeof(float));
+        if (dec) decoder_query(dec->temporal_query, dec->temporal_q_norm, true);
+        temporal_attention(B, T, read_rings, layer, first_query, dec ? first_result : T, kv_only_rows, ws);
+        const int frames = frames_total - first_query;
+        const int rows = frames * K;
+        x += static_cast<size_t>(first_query) * K * D;
+        project(rows, D, t_q_dim, norm_buf, blk.temporal_output, x, true);
+        actor_ffn(x, rows, blk.mid_ffn_up, blk.mid_ffn_down);
+
+        if (dec) {
+            project(decoder_rows, D_o, t_q_dim, out_q, dec->temporal_output, ws.out_rows.data(), true);
+            decoder_query(dec->spatial_query, dec->spatial_q_norm, false);
+        }
+        spatial(x, frames, blk.post_spatial_qkv, blk.post_spatial_q_norm, blk.post_spatial_k_norm,
+                blk.post_spatial_output, dec ? results : 0, last_layer);
+        if (!idle || !last_layer) actor_ffn(x, last_layer ? readout_rows : rows, blk.post_ffn_up, blk.post_ffn_down);
+
+        if (dec) {
+            float* y = ws.out_rows.data();
+            float* h = qkv_buf;
+            project(decoder_rows, D_o, s_dim, out_q, dec->spatial_output, y, true);
+            if (os.ffn_kind == "swiglu") {
+                rms_norm_rows(y, norm_buf, decoder_rows, D_o, eps);
+                project(decoder_rows, 2 * F_o, D_o, norm_buf, dec->ffn_gate_value, h, false,
+                        dec->ffn_gate_value_bias.f32());
+                for (int r = 0; r < decoder_rows; ++r) {
+                    const float* row = h + static_cast<size_t>(r) * (2 * F_o);
+                    float* dst = h + static_cast<size_t>(r) * F_o;
+                    for (int j = 0; j < F_o; ++j) {
+                        const float g = row[j];
+                        dst[j] = (g / (1.0f + std::exp(-g))) * row[j + F_o];
+                    }
+                }
+                project(decoder_rows, D_o, F_o, h, dec->ffn_output, y, true, dec->ffn_output_bias.f32());
+            } else {
+                relu2_ffn(decoder_rows, D_o, F_o, y, norm_buf, h, dec->ffn_up, dec->ffn_down);
             }
         }
-
-        const float* keys = ws.qkv_buf.data() + t_q_dim;
-        temporal_attention(B, T, read_rings, layer, ws.qkv_buf.data(), t_qkv_dim,
-                           keys, keys + t_kv_dim, t_qkv_dim, ws.attn_out.data(), ws);
-
-        // Residual add: rows += temporal_output(attn_out).
-        linear_f32(total_rows, D, t_q_dim, ws.attn_out.data(), blk.temporal_output, nullptr, ws.rows.data(), true);
-
-        // --- Mid-FFN + Post-Spatial MHA (exposed to outcome decoder) + Post-FFN ---
-        run_relu2_ffn(blk.mid_ffn_up, blk.mid_ffn_down);
-        run_spatial_sublayer(layer, blk.post_spatial_qkv, blk.post_spatial_q_norm, blk.post_spatial_k_norm, blk.post_spatial_output, with_outcome);
-        run_relu2_ffn(blk.post_ffn_up, blk.post_ffn_down);
     }
 
-    // 3. Output norm + folded tile readout + direct global readout.
-    rms_norm_rows(ws.rows.data(), ws.norm_buf.data(), total_rows, D, eps);
-    const float* out_gain = model_->actor_output_norm.f32();
-    for (int32_t r = 0; r < total_rows; ++r) {
-        float* y = ws.norm_buf.data() + static_cast<size_t>(r) * D;
-        for (int32_t d = 0; d < D; ++d) y[d] *= out_gain[d];
-    }
-
-    const int32_t tile_keys = as.tile_keys;
-    const int32_t tile_fams = as.tile_families;
-    const int32_t global_acts = as.global_actions;
-    const int32_t A = as.actions;
     out.batch = B;
-    out.frames = T;
-    out.actions = A;
-    out.logits.resize(static_cast<size_t>(B) * T * A);
-    out.probabilities.resize(static_cast<size_t>(B) * T * A);
+    out.frames = last_only ? 1 : T;
+    out.actions = as.actions;
     out.has_outcome = false;
-
-    const int32_t tile_acts = tile_keys * tile_fams;
-    const float* tile_b = model_->actor_readout_tile_b.f32();
-    const float* glob_b = model_->actor_readout_global_b.f32();
-    for (int32_t bt = 0; bt < frames_total; ++bt) {
-        const float* frame_rows = ws.norm_buf.data() + static_cast<size_t>(bt) * K * D;
-        float* frame_logits = out.logits.data() + static_cast<size_t>(bt) * A;
-        linear_f32(tile_keys, tile_fams, D, frame_rows, model_->actor_readout_tile_w, tile_b, frame_logits, false);
-        linear_f32(
-            1, global_acts, D, frame_rows + static_cast<size_t>(K - 1) * D,
-            model_->actor_readout_global_w, glob_b, frame_logits + tile_acts, false
-        );
-
-        const uint8_t* mask = legal_masks + static_cast<size_t>(bt) * A;
-        float* frame_probs = out.probabilities.data() + static_cast<size_t>(bt) * A;
-        float mx = -1.0e30f;
-        bool any_legal = false;
-        for (int32_t a = 0; a < A; ++a) {
-            if (mask[a]) {
-                any_legal = true;
-                if (frame_logits[a] > mx) mx = frame_logits[a];
-            } else {
-                frame_logits[a] = MASKED_LOGIT;
-            }
-        }
-        if (!any_legal) throw std::runtime_error("mikiri: legal mask has no legal action");
-        float sum = 0.0f;
-        for (int32_t a = 0; a < A; ++a) {
-            if (mask[a]) {
-                float e = std::exp(frame_logits[a] - mx);
-                frame_probs[a] = e;
-                sum += e;
-            } else {
-                frame_probs[a] = 0.0f;
-            }
-        }
-        const float inv = 1.0f / sum;
-        for (int32_t a = 0; a < A; ++a) frame_probs[a] *= inv;
+    if (!idle) {
+        actor_readout(*model_, ws.rows.data() + row_offset * D, readout_rows, masks, ws, out);
     }
-
     if (with_outcome) {
-        run_outcome_decoder(B, T, read_rings, cells, legal_masks, ws, out);
+        outcome_readout(*model_, masks, ws, out);
     }
 
-    // 4. Atomically commit fresh temporal KV to write_rings after actor (and optional decoder) succeeded.
-    if (any_write) {
-        for (int32_t b = 0; b < B; ++b) {
-            RingHistory* w_ring = write_rings[b];
-            if (!w_ring) continue;
-            const int64_t base_pos = w_ring->position();
-            if (ring_cap > 0) {
-                // Only the last min(T, ring_cap) frames remain live in the ring after advancing T steps.
-                const int32_t t_start = std::max(0, T - ring_cap);
-                for (int32_t layer = 0; layer < L; ++layer) {
-                    const size_t layer_base = static_cast<size_t>(layer) * B * T * K * t_kv_dim;
-                    for (int32_t t = t_start; t < T; ++t) {
-                        const int32_t slot = static_cast<int32_t>((base_pos + t) % ring_cap);
-                        for (int32_t k = 0; k < K; ++k) {
-                            const size_t f_row = (static_cast<size_t>(b) * T + t) * K + k;
-                            for (int32_t m = 0; m < t_kv; ++m) {
-                                const size_t off = layer_base + f_row * t_kv_dim + static_cast<size_t>(m) * t_hd;
-                                w_ring->write_kv(
-                                    layer, k * t_kv + m, slot,
-                                    ws.tap_temporal_k.data() + off,
-                                    ws.tap_temporal_v.data() + off
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            w_ring->advance_counters(T);
-        }
-    }
-}
-
-void MikiriRunner::run_outcome_decoder(
-    int32_t B,
-    int32_t T,
-    const RingHistory* const* read_rings,
-    const int16_t* cells,
-    const uint8_t* legal_masks,
-    Workspace& ws,
-    ForwardResult& out
-) const {
-    const ActorSpec& as = model_->actor();
-    const OutcomeSpec& os = model_->outcome();
-    const RiichiSpec& rs = model_->riichi();
-    const int32_t K = as.keys;
-    const int32_t L = as.layers;
-    const int32_t D_o = os.width;
-    const int32_t F_o = os.ffn_width;
-    const int32_t t_heads = as.temporal_heads;
-    const int32_t t_hd = as.temporal_head_dim;
-    const int32_t t_q_dim = as.temporal_q_dim();
-    const int32_t t_kv_dim = as.temporal_kv_dim();
-    const int32_t s_heads = as.spatial_heads;
-    const int32_t s_hd = as.spatial_head_dim;
-    const int32_t s_dim = as.spatial_dim();
-    const float eps = as.rms_eps;
-    const int32_t frames_total = B * T;
-    const int32_t total_rows = frames_total * K;
-
-    ws.out_rows.resize(static_cast<size_t>(total_rows) * D_o);
-    ws.out_norm.resize(static_cast<size_t>(total_rows) * D_o);
-    ws.out_q.resize(static_cast<size_t>(total_rows) * std::max(t_q_dim, s_dim));
-    ws.out_attn.resize(static_cast<size_t>(total_rows) * std::max(t_q_dim, s_dim));
-    ws.out_ffn.resize(static_cast<size_t>(total_rows) * (os.ffn_kind == "swiglu" ? 2 * F_o : F_o));
-
-    embed_tokens(
-        model_->outcome_embed_cell, model_->outcome_embed_key, model_->outcome_entry_inv_freq,
-        cells, B, T, K, as.slots, as.cell_vocab, D_o, ws.out_rows.data()
-    );
-
-    const int32_t t_half = t_hd / 2;
-    std::vector<float> rope_cos(static_cast<size_t>(B) * T * t_half);
-    std::vector<float> rope_sin(static_cast<size_t>(B) * T * t_half);
-    for (int32_t b = 0; b < B; ++b) {
-        const int64_t base_pos = read_rings[b]->position();
-        for (int32_t t = 0; t < T; ++t) {
-            const float pos = static_cast<float>(base_pos + t);
-            float* c_dst = rope_cos.data() + (static_cast<size_t>(b) * T + t) * t_half;
-            float* s_dst = rope_sin.data() + (static_cast<size_t>(b) * T + t) * t_half;
-            for (int32_t j = 0; j < t_half; ++j) {
-                const float angle = pos * model_->temporal_rope_inv_freq[static_cast<size_t>(j)];
-                c_dst[j] = std::cos(angle);
-                s_dst[j] = std::sin(angle);
-            }
-        }
-    }
-
-    const float s_scale = 1.0f / std::sqrt(static_cast<float>(s_hd));
-
-    for (int32_t layer = 0; layer < L; ++layer) {
-        const OutcomeBlockWeights& blk = model_->outcome_blocks[static_cast<size_t>(layer)];
-        const size_t t_layer_base = static_cast<size_t>(layer) * B * T * K * t_kv_dim;
-        const size_t s_layer_base = static_cast<size_t>(layer) * B * T * K * s_dim;
-
-        // --- Temporal cross-attention querying actor temporal KV ---
-        rms_norm_rows(ws.out_rows.data(), ws.out_norm.data(), total_rows, D_o, eps);
-        linear_f32(total_rows, t_q_dim, D_o, ws.out_norm.data(), blk.temporal_query, nullptr, ws.out_q.data(), false);
-        for (int32_t b = 0; b < B; ++b) {
-            for (int32_t t = 0; t < T; ++t) {
-                const float* c_buf = rope_cos.data() + (static_cast<size_t>(b) * T + t) * t_half;
-                const float* s_buf = rope_sin.data() + (static_cast<size_t>(b) * T + t) * t_half;
-                for (int32_t k = 0; k < K; ++k) {
-                    const size_t row_idx = (static_cast<size_t>(b) * T + t) * K + k;
-                    float* q_base = ws.out_q.data() + row_idx * t_q_dim;
-                    for (int32_t h = 0; h < t_heads; ++h) {
-                        float* qh = q_base + static_cast<size_t>(h) * t_hd;
-                        if (os.qk_norm) rms_norm_inplace_with_gain(qh, blk.temporal_q_norm.f32(), t_hd, eps);
-                        rotate_half_split_inplace(qh, c_buf, s_buf, t_hd);
+    for (int b = 0; b < B; ++b) {
+        RingHistory* ring = write_rings ? write_rings[b] : nullptr;
+        if (!ring) continue;
+        if (live) {
+            const int start = static_cast<int>((ring->position() + T - live) % ring_cap);
+            const int first = std::min(live, ring_cap - start);
+            for (int layer = 0; layer < L; ++layer) {
+                const size_t base = (static_cast<size_t>(layer) * B + b) * streams;
+                for (int stream = 0; stream < streams; ++stream) {
+                    const size_t off = (base + stream) * chunk_bytes;
+                    ring->write_kv(layer, stream, start, first, staged_k + off, staged_v + off);
+                    if (first < live) {
+                        const size_t wrap = off + first * slot_bytes;
+                        ring->write_kv(layer, stream, 0, live - first, staged_k + wrap, staged_v + wrap);
                     }
                 }
             }
         }
-
-        temporal_attention(B, T, read_rings, layer, ws.out_q.data(), t_q_dim,
-                           ws.tap_temporal_k.data() + t_layer_base, ws.tap_temporal_v.data() + t_layer_base,
-                           t_kv_dim, ws.out_attn.data(), ws);
-        linear_f32(total_rows, D_o, t_q_dim, ws.out_attn.data(), blk.temporal_output, nullptr, ws.out_rows.data(), true);
-
-        // --- Spatial cross-attention querying actor spatial KV ---
-        rms_norm_rows(ws.out_rows.data(), ws.out_norm.data(), total_rows, D_o, eps);
-        linear_f32(total_rows, s_dim, D_o, ws.out_norm.data(), blk.spatial_query, nullptr, ws.out_q.data(), false);
-        if (os.qk_norm) {
-            const float* sqn = blk.spatial_q_norm.f32();
-            for (int32_t r = 0; r < total_rows; ++r) {
-                float* q_base = ws.out_q.data() + static_cast<size_t>(r) * s_dim;
-                for (int32_t h = 0; h < s_heads; ++h) {
-                    rms_norm_inplace_with_gain(q_base + static_cast<size_t>(h) * s_hd, sqn, s_hd, eps);
-                }
-            }
-        }
-        spatial_attention(frames_total, K, s_heads, s_hd, s_scale, ws.out_q.data(),
-                          ws.tap_spatial_k.data() + s_layer_base, ws.tap_spatial_v.data() + s_layer_base,
-                          s_dim, ws.out_attn.data(), ws);
-        linear_f32(total_rows, D_o, s_dim, ws.out_attn.data(), blk.spatial_output, nullptr, ws.out_rows.data(), true);
-
-        // --- Decoder FFN (SwiGLU or ReLU^2) ---
-        rms_norm_rows(ws.out_rows.data(), ws.out_norm.data(), total_rows, D_o, eps);
-        if (os.ffn_kind == "swiglu") {
-            const float* gvb = blk.ffn_gate_value_bias.data ? blk.ffn_gate_value_bias.f32() : nullptr;
-            const float* ob = blk.ffn_output_bias.data ? blk.ffn_output_bias.f32() : nullptr;
-            linear_f32(total_rows, 2 * F_o, D_o, ws.out_norm.data(), blk.ffn_gate_value, gvb, ws.out_ffn.data(), false);
-            for (int32_t r = 0; r < total_rows; ++r) {
-                float* row = ws.out_ffn.data() + static_cast<size_t>(r) * (2 * F_o);
-                float* dst = ws.out_ffn.data() + static_cast<size_t>(r) * F_o;
-                for (int32_t j = 0; j < F_o; ++j) {
-                    const float g = row[j];
-                    const float v = row[j + F_o];
-                    dst[j] = (g / (1.0f + std::exp(-g))) * v;
-                }
-            }
-            linear_f32(total_rows, D_o, F_o, ws.out_ffn.data(), blk.ffn_output, ob, ws.out_rows.data(), true);
-        } else {
-            linear_f32(total_rows, F_o, D_o, ws.out_norm.data(), blk.ffn_up, nullptr, ws.out_ffn.data(), false);
-            relu_squared(ws.out_ffn.data(), static_cast<size_t>(total_rows) * F_o);
-            linear_f32(total_rows, D_o, F_o, ws.out_ffn.data(), blk.ffn_down, nullptr, ws.out_rows.data(), true);
-        }
-    }
-
-    // Output norm + action ending probabilities + physical tile danger probabilities.
-    rms_norm_rows(ws.out_rows.data(), ws.out_norm.data(), total_rows, D_o, eps);
-    const float* gain = model_->outcome_output_norm.f32();
-    for (int32_t r = 0; r < total_rows; ++r) {
-        float* y = ws.out_norm.data() + static_cast<size_t>(r) * D_o;
-        for (int32_t d = 0; d < D_o; ++d) y[d] *= gain[d];
-    }
-
-    const int32_t C_e = os.ending_classes;
-    const int32_t A = as.actions;
-    const int32_t tile_keys = as.tile_keys;
-    const int32_t tile_fams = as.tile_families;
-    const int32_t global_acts = as.global_actions;
-    const int32_t tile_acts = tile_keys * tile_fams;
-    const int32_t opp = os.opponents;
-    const int32_t d_cls = os.tile_danger_classes;
-    const int32_t ot = opp * d_cls;
-    const int32_t phys = rs.physical_tiles;
-
-    out.has_outcome = true;
-    out.ending_classes = C_e;
-    out.physical_tiles = phys;
-    out.opponents = opp;
-    out.tile_danger_classes = d_cls;
-    out.outcome_action_probs.resize(static_cast<size_t>(frames_total) * A * C_e);
-    out.outcome_value_probs.resize(static_cast<size_t>(frames_total) * os.value_bins);
-    out.outcome_temperature.resize(frames_total);
-    out.outcome_tile_danger.resize(static_cast<size_t>(frames_total) * phys * ot);
-    ws.out_head.resize(static_cast<size_t>(tile_keys) * 2 * ot);
-
-    const float* tb = model_->outcome_readout_tile_b.f32();
-    const float* gb = model_->outcome_readout_global_b.f32();
-    const float* db = model_->outcome_tile_danger_b.f32();
-
-    for (int32_t bt = 0; bt < frames_total; ++bt) {
-        const float* frame_rows = ws.out_norm.data() + static_cast<size_t>(bt) * K * D_o;
-        const float* state = frame_rows + static_cast<size_t>(K - 1) * D_o;
-        float* value = out.outcome_value_probs.data() + static_cast<size_t>(bt) * os.value_bins;
-        linear_f32(1, os.value_bins, D_o, state, model_->outcome_value_w, model_->outcome_value_b.f32(), value, false);
-        softmax_inplace(value, os.value_bins);
-        float raw;
-        linear_f32(1, 1, D_o, state, model_->outcome_temperature_w, model_->outcome_temperature_b.f32(), &raw, false);
-        out.outcome_temperature[bt] = os.temperature_unit * std::exp(raw);
-        float* act_dst = out.outcome_action_probs.data() + static_cast<size_t>(bt) * A * C_e;
-        linear_f32(tile_keys, tile_fams * C_e, D_o, frame_rows, model_->outcome_readout_tile_w, tb, act_dst, false);
-        linear_f32(
-            1, global_acts * C_e, D_o, state,
-            model_->outcome_readout_global_w, gb, act_dst + static_cast<size_t>(tile_acts) * C_e, false
-        );
-        const uint8_t* mask = legal_masks + static_cast<size_t>(bt) * A;
-        for (int32_t a = 0; a < A; ++a) {
-            float* probs = act_dst + static_cast<size_t>(a) * C_e;
-            if (mask[a]) {
-                softmax_inplace(probs, C_e);
-            } else {
-                std::memset(probs, 0, static_cast<size_t>(C_e) * sizeof(float));
-            }
-        }
-
-        // Physical tile danger: ordinary tiles [0..tile_keys) use slot 0; red_tile_rows use slot 1.
-        linear_f32(tile_keys, 2 * ot, D_o, frame_rows, model_->outcome_tile_danger_w, db, ws.out_head.data(), false);
-        float* danger_dst = out.outcome_tile_danger.data() + static_cast<size_t>(bt) * phys * ot;
-        for (int32_t tk = 0; tk < tile_keys; ++tk) {
-            const float* src = ws.out_head.data() + static_cast<size_t>(tk) * (2 * ot);
-            float* dst = danger_dst + static_cast<size_t>(tk) * ot;
-            std::memcpy(dst, src, static_cast<size_t>(ot) * sizeof(float));
-            for (int32_t o = 0; o < opp; ++o) softmax_inplace(dst + static_cast<size_t>(o) * d_cls, d_cls);
-        }
-        for (size_t ri = 0; ri < rs.red_tile_rows.size(); ++ri) {
-            const int32_t row = rs.red_tile_rows[ri];
-            const float* src = ws.out_head.data() + static_cast<size_t>(row) * (2 * ot) + ot;
-            float* dst = danger_dst + static_cast<size_t>(tile_keys + static_cast<int32_t>(ri)) * ot;
-            std::memcpy(dst, src, static_cast<size_t>(ot) * sizeof(float));
-            for (int32_t o = 0; o < opp; ++o) softmax_inplace(dst + static_cast<size_t>(o) * d_cls, d_cls);
-        }
+        ring->advance_counters(T);
     }
 }
 

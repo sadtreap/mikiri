@@ -12,7 +12,7 @@ import {
   type ParsedMikiriPackage,
   decodeTensorF32,
 } from "./safetensors.ts";
-import { normalizeState, softmaxInplace, logAlpha, type ForwardOutput, type MikiriComputeBackend, type MikiriComputeRing } from "./webgpu_backend.ts";
+import { normalizeState, softmaxInplace, logAlpha, type ForwardOutput, type ForwardSelection, type MikiriComputeBackend, type MikiriComputeRing } from "./webgpu_backend.ts";
 
 const MASKED_LOGIT = -1.0e30;
 const _bf16F32 = new Float32Array(1);
@@ -68,19 +68,32 @@ function rotateHalfSplit(
   buf: Float32Array,
   offset: number,
   dim: number,
-  angleScale: number,
-  invFreq: Float32Array,
+  rotations: Float64Array,
+  base = 0,
 ): void {
   const half = dim >>> 1;
   for (let j = 0; j < half; j++) {
-    const angle = angleScale * invFreq[j];
-    const c = Math.cos(angle);
-    const s = Math.sin(angle);
+    const c = rotations[base + j];
+    const s = rotations[base + half + j];
     const x0 = buf[offset + j];
     const x1 = buf[offset + half + j];
     buf[offset + j] = x0 * c - x1 * s;
     buf[offset + half + j] = x1 * c + x0 * s;
   }
+}
+
+function rotationTable(invFreq: Float32Array, first: number, frames = 1): Float64Array {
+  const half = invFreq.length;
+  const table = new Float64Array(2 * frames * half);
+  for (let f = 0; f < frames; f++) {
+    const base = 2 * f * half;
+    for (let j = 0; j < half; j++) {
+      const angle = (first + f) * invFreq[j];
+      table[base + j] = Math.cos(angle);
+      table[base + half + j] = Math.sin(angle);
+    }
+  }
+  return table;
 }
 
 function buildInvFreq(dim: number, ropeBase: number): Float32Array {
@@ -101,7 +114,48 @@ function matmulT(
   bias?: Float32Array,
 ): Float32Array {
   const out = new Float32Array(m * n);
-  for (let r = 0; r < m; r++) {
+  let r = 0;
+  for (; r <= m - 3; r += 3) {
+    const aOff = r * k;
+    const cOff = r * n;
+    let c = 0;
+    for (; c <= n - 3; c += 3) {
+      const bOff = c * k;
+      let s00 = bias ? bias[c] : 0, s01 = bias ? bias[c + 1] : 0, s02 = bias ? bias[c + 2] : 0;
+      let s10 = s00, s11 = s01, s12 = s02;
+      let s20 = s00, s21 = s01, s22 = s02;
+      for (let i = 0; i < k; i++) {
+        const a0 = a[aOff + i], a1 = a[aOff + i + k], a2 = a[aOff + i + 2 * k];
+        const b0 = b[bOff + i], b1 = b[bOff + i + k], b2 = b[bOff + i + 2 * k];
+        s00 += a0 * b0;
+        s01 += a0 * b1;
+        s02 += a0 * b2;
+        s10 += a1 * b0;
+        s11 += a1 * b1;
+        s12 += a1 * b2;
+        s20 += a2 * b0;
+        s21 += a2 * b1;
+        s22 += a2 * b2;
+      }
+      out[cOff + c] = s00;
+      out[cOff + c + 1] = s01;
+      out[cOff + c + 2] = s02;
+      out[cOff + c + n] = s10;
+      out[cOff + c + n + 1] = s11;
+      out[cOff + c + n + 2] = s12;
+      out[cOff + c + 2 * n] = s20;
+      out[cOff + c + 2 * n + 1] = s21;
+      out[cOff + c + 2 * n + 2] = s22;
+    }
+    for (; c < n; ++c) {
+      for (let j = 0; j < 3; j++) {
+        let acc = bias ? bias[c] : 0;
+        for (let i = 0; i < k; i++) acc += a[aOff + j * k + i] * b[c * k + i];
+        out[cOff + j * n + c] = acc;
+      }
+    }
+  }
+  for (; r < m; r++) {
     const aOff = r * k;
     const cOff = r * n;
     for (let c = 0; c < n; c++) {
@@ -152,9 +206,9 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
   public readonly kind = "reference" as const;
   public readonly manifest: MikiriManifest;
   private readonly weights = new Map<string, Float32Array>();
-  private readonly entryInv: Float32Array;
+  private readonly entryRotation: Float64Array;
   private readonly ropeInv: Float32Array;
-  private readonly outcomeEntryInv: Float32Array | null;
+  private readonly outcomeEntryRotation: Float64Array | null;
   private readonly ringNumel: number;
 
   constructor(pkg: ParsedMikiriPackage) {
@@ -163,10 +217,10 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
       this.weights.set(name, decodeTensorF32(rec));
     }
     const a = pkg.manifest.actor;
-    this.entryInv = buildInvFreq(a.width, a.rope_base);
+    this.entryRotation = rotationTable(buildInvFreq(a.width, a.rope_base), logAlpha);
     this.ropeInv = buildInvFreq(a.temporal_head_dim, a.rope_base);
-    this.outcomeEntryInv = pkg.manifest.outcome
-      ? buildInvFreq(pkg.manifest.outcome.width, a.rope_base)
+    this.outcomeEntryRotation = pkg.manifest.outcome
+      ? rotationTable(buildInvFreq(pkg.manifest.outcome.width, a.rope_base), logAlpha)
       : null;
     const ringCap = Math.max(1, a.window - 1);
     this.ringNumel = a.layers * a.keys * a.temporal_kv_heads * ringCap * a.temporal_head_dim;
@@ -183,12 +237,16 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     frames: number,
     writeRing: boolean,
     withOutcome: boolean,
+    selection: ForwardSelection,
   ): ForwardOutput {
     const a = this.manifest.actor;
     if (withOutcome && !this.manifest.outcome) {
       throw new Error("mikiri: model does not include an outcome decoder");
     }
-    const rows = frames * a.keys;
+    const outputFrames = selection === "all" ? frames : selection === "last" ? 1 : 0;
+    const first = frames - outputFrames;
+    const outputRows = outputFrames * a.keys;
+    let rows = frames * a.keys;
     const tq = a.temporal_heads * a.temporal_head_dim;
     const tkv = a.temporal_kv_heads * a.temporal_head_dim;
     const sd = a.spatial_heads * a.spatial_head_dim;
@@ -196,8 +254,10 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     const ringCap = Math.max(1, a.window - 1);
     const layerKvStride = a.keys * a.temporal_kv_heads * ringCap * a.temporal_head_dim;
 
+    const rotations = rotationTable(this.ropeInv, ring.position, frames);
+
     // 1. Embed actor input.
-    const x = new Float32Array(rows * a.width);
+    let x = new Float32Array(rows * a.width);
     const cellEmb = this.weights.get("actor.embed.cell")!;
     const keyEmb = this.weights.get("actor.embed.key")!;
     for (let f = 0; f < frames; f++) {
@@ -215,7 +275,7 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
             for (let d = 0; d < a.width; d++) x[dst + d] += cellEmb[cOff + d];
           }
         }
-        rotateHalfSplit(x, dst, a.width, logAlpha, this.entryInv);
+        rotateHalfSplit(x, dst, a.width, this.entryRotation);
       }
     }
 
@@ -235,16 +295,16 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
       const sv = new Float32Array(rows * sd);
       for (let row = 0; row < rows; row++) {
         const base = row * 3 * sd;
+        sq.set(sqkv.subarray(base, base + sd), row * sd);
+        sk.set(sqkv.subarray(base + sd, base + 2 * sd), row * sd);
+        sv.set(sqkv.subarray(base + 2 * sd, base + 3 * sd), row * sd);
         for (let h = 0; h < a.spatial_heads; h++) {
-          const dst = (row * a.spatial_heads + h) * a.spatial_head_dim;
-          sq.set(sqkv.subarray(base + h * a.spatial_head_dim, base + (h + 1) * a.spatial_head_dim), dst);
-          sk.set(sqkv.subarray(base + sd + h * a.spatial_head_dim, base + sd + (h + 1) * a.spatial_head_dim), dst);
-          sv.set(sqkv.subarray(base + 2 * sd + h * a.spatial_head_dim, base + 2 * sd + (h + 1) * a.spatial_head_dim), dst);
+          const dst = row * sd + h * a.spatial_head_dim;
           rmsNormInplace(sq, dst, a.spatial_head_dim, a.rms_eps, sqNorm);
           rmsNormInplace(sk, dst, a.spatial_head_dim, a.rms_eps, skNorm);
         }
       }
-      const sAttn = this.attendSpatial(sq, sk, sv, frames, a.keys, a.spatial_heads, a.spatial_head_dim);
+      const sAttn = this.attendSpatial(sq, sk, sv, rows / a.keys, a.keys, a.spatial_heads, a.spatial_head_dim);
       const sOut = matmulT(sAttn, this.weights.get(`${prefix}.output.weight`)!, rows, a.width, sd);
       for (let i = 0; i < x.length; i++) x[i] += sOut[i];
       return { sk, sv };
@@ -273,29 +333,31 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
       const qkv = matmulT(normBuf, this.weights.get(`${p}temporal.qkv.weight`)!, rows, tq + 2 * tkv, a.width);
       const qNorm = this.weights.get(`${p}temporal.q_norm`)!;
       const kNorm = this.weights.get(`${p}temporal.k_norm`)!;
-      const qArr = new Float32Array(rows * tq);
+      const firstQuery = layer + 1 === a.layers ? first : 0;
+      const qArr = new Float32Array((frames - firstQuery) * a.keys * tq);
       const kNew = new Float32Array(rows * tkv);
       const vNew = new Float32Array(rows * tkv);
 
       for (let f = 0; f < frames; f++) {
-        const pos = ring.position + f;
+        const angleOffset = f * a.temporal_head_dim;
         for (let k = 0; k < a.keys; k++) {
           const row = f * a.keys + k;
           const base = row * (tq + 2 * tkv);
-          for (let h = 0; h < a.temporal_heads; h++) {
-            const dst = (row * a.temporal_heads + h) * a.temporal_head_dim;
-            qArr.set(qkv.subarray(base + h * a.temporal_head_dim, base + (h + 1) * a.temporal_head_dim), dst);
-            rmsNormInplace(qArr, dst, a.temporal_head_dim, a.rms_eps, qNorm);
-            rotateHalfSplit(qArr, dst, a.temporal_head_dim, pos, this.ropeInv);
+          if (f >= firstQuery) {
+            const start = (row - firstQuery * a.keys) * tq;
+            qArr.set(qkv.subarray(base, base + tq), start);
+            for (let h = 0; h < a.temporal_heads; h++) {
+              const dst = start + h * a.temporal_head_dim;
+              rmsNormInplace(qArr, dst, a.temporal_head_dim, a.rms_eps, qNorm);
+              rotateHalfSplit(qArr, dst, a.temporal_head_dim, rotations, angleOffset);
+            }
           }
+          kNew.set(qkv.subarray(base + tq, base + tq + tkv), row * tkv);
+          vNew.set(qkv.subarray(base + tq + tkv, base + tq + 2 * tkv), row * tkv);
           for (let h = 0; h < a.temporal_kv_heads; h++) {
-            const dst = (row * a.temporal_kv_heads + h) * a.temporal_head_dim;
-            const kSrc = base + tq + h * a.temporal_head_dim;
-            const vSrc = base + tq + tkv + h * a.temporal_head_dim;
-            kNew.set(qkv.subarray(kSrc, kSrc + a.temporal_head_dim), dst);
-            vNew.set(qkv.subarray(vSrc, vSrc + a.temporal_head_dim), dst);
+            const dst = row * tkv + h * a.temporal_head_dim;
             rmsNormInplace(kNew, dst, a.temporal_head_dim, a.rms_eps, kNorm);
-            rotateHalfSplit(kNew, dst, a.temporal_head_dim, pos, this.ropeInv);
+            rotateHalfSplit(kNew, dst, a.temporal_head_dim, rotations, angleOffset);
           }
         }
       }
@@ -307,9 +369,18 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
           vNew[d] = roundBf16Scalar(vNew[d]);
         }
       }
+      if (writeRing || withOutcome) {
+        tapTemporalK.push(kNew);
+        tapTemporalV.push(vNew);
+      }
+      if (firstQuery) {
+        rows = outputRows;
+        if (!rows) break;
+        x = x.subarray(firstQuery * a.keys * a.width);
+      }
       const tAttn = this.attendTemporal(
-        qArr, kNew, vNew, ring, layer, frames, a.keys, a.temporal_heads,
-        a.temporal_kv_heads, a.temporal_head_dim, a.window, ringCap, layerKvStride, group,
+        qArr, kNew, vNew, ring, layer, frames - firstQuery, a.keys, a.temporal_heads,
+        a.temporal_kv_heads, a.temporal_head_dim, a.window, ringCap, layerKvStride, group, firstQuery,
       );
       const tOut = matmulT(tAttn, this.weights.get(`${p}temporal.output.weight`)!, rows, a.width, tq);
       for (let i = 0; i < x.length; i++) x[i] += tOut[i];
@@ -319,17 +390,19 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
       const { sk, sv } = runSpatialSublayer(`${p}post_spatial`);
       runRelu2Ffn(`${p}post_ffn`);
 
-      tapTemporalK.push(kNew);
-      tapTemporalV.push(vNew);
-      tapSpatialK.push(sk);
-      tapSpatialV.push(sv);
+      if (withOutcome && outputRows) {
+        const start = (rows - outputRows) * sd;
+        tapSpatialK.push(start ? sk.slice(start) : sk);
+        tapSpatialV.push(start ? sv.slice(start) : sv);
+      }
     }
 
     // Readout
+    if (first) legalMasks = legalMasks.subarray(first * a.actions);
     rmsNormCopy(x, normBuf, rows, a.width, a.rms_eps, this.weights.get("actor.output_norm")!);
-    const tileRows = new Float32Array(frames * a.tile_keys * a.width);
-    const regRows = new Float32Array(frames * a.width);
-    for (let f = 0; f < frames; f++) {
+    const tileRows = new Float32Array(outputFrames * a.tile_keys * a.width);
+    const regRows = new Float32Array(outputFrames * a.width);
+    for (let f = 0; f < outputFrames; f++) {
       tileRows.set(
         normBuf.subarray(f * a.keys * a.width, (f * a.keys + a.tile_keys) * a.width),
         f * a.tile_keys * a.width,
@@ -342,7 +415,7 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     const tLogits = matmulT(
       tileRows,
       this.weights.get("actor.readout.tile.weight")!,
-      frames * a.tile_keys,
+      outputFrames * a.tile_keys,
       a.tile_families,
       a.width,
       this.weights.get("actor.readout.tile.bias")!,
@@ -350,16 +423,16 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     const gLogits = matmulT(
       regRows,
       this.weights.get("actor.readout.global.weight")!,
-      frames,
+      outputFrames,
       a.global_actions,
       a.width,
       this.weights.get("actor.readout.global.bias")!,
     );
 
-    const logits = new Float32Array(frames * a.actions);
-    const probabilities = new Float32Array(frames * a.actions);
+    const logits = new Float32Array(outputFrames * a.actions);
+    const probabilities = new Float32Array(outputFrames * a.actions);
     const ta = a.tile_keys * a.tile_families;
-    for (let f = 0; f < frames; f++) {
+    for (let f = 0; f < outputFrames; f++) {
       const dst = f * a.actions;
       let maxV = -Infinity;
       for (let act = 0; act < a.actions; act++) {
@@ -382,9 +455,10 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     let outcomeTileDanger: Float32Array | undefined;
     let outcomeValueProbs: Float32Array | undefined;
     let outcomeTemperature: Float32Array | undefined;
-    if (withOutcome && this.manifest.outcome) {
+    if (outputFrames && withOutcome && this.manifest.outcome) {
       const oRes = this.runOutcomeDecoder(
-        cells, legalMasks, frames, logAlpha, ring, tapTemporalK, tapTemporalV, tapSpatialK, tapSpatialV,
+        cells.subarray(first * a.keys * a.slots), legalMasks, outputFrames,
+        rotations.subarray(first * a.temporal_head_dim), ring, tapTemporalK, tapTemporalV, tapSpatialK, tapSpatialV, first,
       );
       outcomeActionProbs = oRes.actionProbs;
       outcomeTileDanger = oRes.tileDanger;
@@ -397,7 +471,7 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
       for (let layer = 0; layer < a.layers; layer++) {
         const kNew = tapTemporalK[layer];
         const vNew = tapTemporalV[layer];
-        for (let f = 0; f < frames; f++) {
+        for (let f = Math.max(0, frames - ringCap); f < frames; f++) {
           const slot = (ring.position + f) % ringCap;
           for (let k = 0; k < a.keys; k++) {
             const row = f * a.keys + k;
@@ -415,7 +489,7 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
       ring.validLength = Math.min(ring.validLength + frames, ringCap);
     }
 
-    return { frames, logits, probabilities, outcomeActionProbs, outcomeTileDanger, outcomeValueProbs, outcomeTemperature };
+    return { frames: outputFrames, logits, probabilities, outcomeActionProbs, outcomeTileDanger, outcomeValueProbs, outcomeTemperature };
   }
 
   private attendTemporal(
@@ -433,14 +507,15 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     ringCap: number,
     layerKvStride: number,
     group: number,
+    firstFrame: number,
   ): Float32Array {
     const out = new Float32Array(frames * keys * hQ * d);
     const scale = 1 / Math.sqrt(d);
     const scores = new Float32Array(window);
 
     for (let f = 0; f < frames; f++) {
-      const curPos = ring.position + f;
-      const attendLen = Math.min(ring.validLength + f + 1, window);
+      const curPos = ring.position + firstFrame + f;
+      const attendLen = Math.min(ring.validLength + firstFrame + f + 1, window);
       const startPos = curPos + 1 - attendLen;
       for (let k = 0; k < keys; k++) {
         const row = f * keys + k;
@@ -537,12 +612,13 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     cells: Int16Array,
     legalMasks: Uint8Array,
     frames: number,
-    logAlpha: number,
+    rotations: Float64Array,
     ring: ReferenceRing,
     tapTemporalK: Float32Array[],
     tapTemporalV: Float32Array[],
     tapSpatialK: Float32Array[],
     tapSpatialV: Float32Array[],
+    firstFrame: number,
   ): { actionProbs: Float32Array; tileDanger: Float32Array; valueProbs: Float32Array; temperature: Float32Array } {
     const a = this.manifest.actor;
     const o = this.manifest.outcome!;
@@ -570,7 +646,7 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
             for (let d = 0; d < o.width; d++) x[dst + d] += cellEmb[cOff + d];
           }
         }
-        rotateHalfSplit(x, dst, o.width, logAlpha, this.outcomeEntryInv!);
+        rotateHalfSplit(x, dst, o.width, this.outcomeEntryRotation!);
       }
     }
 
@@ -581,19 +657,19 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
       const qArr = matmulT(normBuf, this.weights.get(`${p}temporal.query.weight`)!, rows, tq, o.width);
       const tqNorm = o.qk_norm ? this.weights.get(`${p}temporal.q_norm`)! : undefined;
       for (let f = 0; f < frames; f++) {
-        const pos = ring.position + f;
+        const angleOffset = f * a.temporal_head_dim;
         for (let k = 0; k < a.keys; k++) {
           const row = f * a.keys + k;
           for (let h = 0; h < a.temporal_heads; h++) {
             const off = (row * a.temporal_heads + h) * a.temporal_head_dim;
             if (tqNorm) rmsNormInplace(qArr, off, a.temporal_head_dim, a.rms_eps, tqNorm);
-            rotateHalfSplit(qArr, off, a.temporal_head_dim, pos, this.ropeInv);
+            rotateHalfSplit(qArr, off, a.temporal_head_dim, rotations, angleOffset);
           }
         }
       }
       const tAttn = this.attendTemporal(
         qArr, tapTemporalK[layer], tapTemporalV[layer], ring, layer, frames, a.keys,
-        a.temporal_heads, a.temporal_kv_heads, a.temporal_head_dim, a.window, ringCap, layerKvStride, group,
+        a.temporal_heads, a.temporal_kv_heads, a.temporal_head_dim, a.window, ringCap, layerKvStride, group, firstFrame,
       );
       const tOut = matmulT(tAttn, this.weights.get(`${p}temporal.output.weight`)!, rows, o.width, tq);
       for (let i = 0; i < x.length; i++) x[i] += tOut[i];
@@ -730,8 +806,9 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     legalMasks: Uint8Array,
     frames: number,
     withOutcome: boolean,
+    selection: ForwardSelection = "all",
   ): Promise<ForwardOutput> {
-    return this.run(ring as ReferenceRing, cells, legalMasks, frames, true, withOutcome);
+    return this.run(ring as ReferenceRing, cells, legalMasks, frames, true, withOutcome, selection);
   }
 
   public async probe(
@@ -740,8 +817,9 @@ export class ReferenceMikiriBackend implements MikiriComputeBackend {
     legalMasks: Uint8Array,
     frames: number,
     withOutcome: boolean,
+    selection: ForwardSelection = "all",
   ): Promise<ForwardOutput> {
-    return this.run(parentRing as ReferenceRing, cells, legalMasks, frames, false, withOutcome);
+    return this.run(parentRing as ReferenceRing, cells, legalMasks, frames, false, withOutcome, selection);
   }
 
   public destroy(): void {

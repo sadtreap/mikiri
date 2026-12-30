@@ -23,8 +23,8 @@ public:
                 const uint8_t model_sha256[32]);
     RingHistory(const RingHistory& other);
     RingHistory& operator=(const RingHistory&) = delete;
-    RingHistory(RingHistory&&) noexcept = default;
-    RingHistory& operator=(RingHistory&&) noexcept = default;
+    RingHistory(RingHistory&& other) noexcept;
+    RingHistory& operator=(RingHistory&& other) noexcept;
 
     void reset();
     RingHistory clone() const { return *this; }
@@ -39,8 +39,10 @@ public:
 private:
     friend class riichi::MjaiSession;
     friend class MikiriRunner;
-    void write_kv(int32_t layer, int32_t stream, int32_t slot, const float* k_vec, const float* v_vec);
-    void read_kv(int32_t layer, int32_t stream, int32_t slot, float* k_out, float* v_out) const;
+    void write_kv(int32_t layer, int32_t stream, int32_t slot, int32_t count,
+                  const uint8_t* keys, const uint8_t* values);
+    void read_kv(int32_t layer, int32_t stream, int32_t slot, int32_t count,
+                 float* k_out, float* v_out, size_t pitch) const;
     void advance_counters(int32_t steps);
 
     void allocate_storage();
@@ -89,11 +91,10 @@ struct Workspace {
     std::vector<float> temp_v;
     std::vector<float> scores;
 
-    // Outcome decoder taps (only populated when with_outcome == true).
-    std::vector<float> tap_temporal_k;  // [L, B, T, K, H_kv, d]
-    std::vector<float> tap_temporal_v;  // [L, B, T, K, H_kv, d]
-    std::vector<float> tap_spatial_k;   // [L, B, T, K, H_s, d_s]
-    std::vector<float> tap_spatial_v;   // [L, B, T, K, H_s, d_s]
+    std::vector<float> tap_temporal_k;
+    std::vector<float> tap_temporal_v;
+    std::vector<float> tap_spatial_k;
+    std::vector<float> tap_spatial_v;
     std::vector<float> out_rows;
     std::vector<float> out_norm;
     std::vector<float> out_q;
@@ -145,6 +146,7 @@ public:
     ) const;
 
 private:
+    friend class riichi::MjaiSession;
     void run_batch_impl(
         int32_t B,
         const RingHistory* const* read_rings,
@@ -154,23 +156,13 @@ private:
         int32_t T,
         bool with_outcome,
         Workspace& ws,
-        ForwardResult& out
+        ForwardResult& out,
+        bool last_only = false
     ) const;
 
     void temporal_attention(
         int32_t B, int32_t T, const RingHistory* const* rings, int32_t layer,
-        const float* queries, int32_t query_stride, const float* keys, const float* values, int32_t kv_stride,
-        float* output, Workspace& ws
-    ) const;
-
-    void run_outcome_decoder(
-        int32_t B,
-        int32_t T,
-        const RingHistory* const* read_rings,
-        const int16_t* cells,
-        const uint8_t* legal_masks,
-        Workspace& ws,
-        ForwardResult& out
+        int32_t first_actor, int32_t first_decoder, int32_t kv_only_rows, Workspace& ws
     ) const;
 
     std::shared_ptr<const MikiriModel> model_;

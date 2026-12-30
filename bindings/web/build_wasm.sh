@@ -13,8 +13,8 @@ if [[ "${1:-}" == "--pthreads" ]]; then
   USE_PTHREADS=1
 fi
 
-if ! command -v emcc >/dev/null 2>&1; then
-  echo "error: Emscripten (emcc) not found in PATH. Install emsdk and source emsdk_env.sh first." >&2
+if ! command -v em++ >/dev/null 2>&1; then
+  echo "error: Emscripten (em++) not found in PATH. Install emsdk and source emsdk_env.sh first." >&2
   exit 1
 fi
 
@@ -45,7 +45,7 @@ if [[ "${USE_PTHREADS}" -eq 1 ]]; then
   OUT_NAME="mikiri_mt.mjs"
 fi
 
-emcc -std=c++17 -O3 -msimd128 -fexceptions -fno-rtti \
+em++ -std=c++17 -O3 -msimd128 -fexceptions -fno-rtti \
   -I"${MIKIRI_ROOT}/src" \
   "${MIKIRI_ROOT}/src/mikiri/core/model.cpp" \
   "${MIKIRI_ROOT}/src/mikiri/core/sha256.cpp" \
@@ -63,6 +63,7 @@ emcc -std=c++17 -O3 -msimd128 -fexceptions -fno-rtti \
   -sMODULARIZE=1 \
   -sEXPORT_ES6=1 \
   -sALLOW_MEMORY_GROWTH=1 \
+  -sSTACK_SIZE=262144 \
   -sINITIAL_MEMORY=67108864 \
   -sMAXIMUM_MEMORY=1073741824 \
   -sEXPORTED_FUNCTIONS="${EXPORTED_FUNCTIONS_COMPACT}" \

@@ -11,13 +11,6 @@
 namespace mikiri {
 namespace {
 
-inline float bf16_to_f32_scalar(uint16_t bits) {
-    uint32_t u = static_cast<uint32_t>(bits) << 16;
-    float out = 0.0f;
-    std::memcpy(&out, &u, sizeof(float));
-    return out;
-}
-
 inline size_t dtype_bytes(DType dt) {
     return dt == DType::F32 ? 4 : 2;
 }
@@ -38,18 +31,18 @@ void validate_finite(const std::string& name, const TensorView& tv) {
     const int64_t n = tv.numel();
     if (tv.dtype == DType::F32) {
         const float* ptr = tv.f32();
+        uint32_t invalid = 0;
         for (int64_t i = 0; i < n; ++i) {
-            if (!std::isfinite(ptr[i])) {
-                throw std::runtime_error("mikiri: non-finite F32 weight in " + name);
-            }
+            uint32_t bits;
+            std::memcpy(&bits, ptr + i, sizeof(bits));
+            invalid |= (bits & 0x7f800000u) == 0x7f800000u;
         }
+        if (invalid) throw std::runtime_error("mikiri: non-finite F32 weight in " + name);
     } else {
         const uint16_t* ptr = tv.bf16();
-        for (int64_t i = 0; i < n; ++i) {
-            if ((ptr[i] & 0x7F80u) == 0x7F80u) {
-                throw std::runtime_error("mikiri: non-finite BF16 weight in " + name);
-            }
-        }
+        uint16_t invalid = 0;
+        for (int64_t i = 0; i < n; ++i) invalid |= (ptr[i] & 0x7f80u) == 0x7f80u;
+        if (invalid) throw std::runtime_error("mikiri: non-finite BF16 weight in " + name);
     }
 }
 
@@ -97,6 +90,18 @@ std::vector<float> build_inv_freq(int32_t dim, float base) {
     return out;
 }
 
+size_t reserve_package(std::vector<uint8_t>& storage, size_t size, uint64_t header_len) {
+    constexpr size_t mask = 63;
+    if (size > storage.max_size() - mask) throw std::length_error("mikiri: model too large");
+    storage.reserve(size + mask);
+    storage.resize(sizeof(header_len));
+    const auto payload = reinterpret_cast<uintptr_t>(storage.data()) + sizeof(header_len) + header_len;
+    const size_t offset = -payload & mask;
+    storage.resize(offset + sizeof(header_len));
+    std::memcpy(storage.data() + offset, &header_len, sizeof(header_len));
+    return offset;
+}
+
 }  // namespace
 
 std::shared_ptr<const MikiriModel> MikiriModel::load_file(const std::string& path) {
@@ -104,41 +109,60 @@ std::shared_ptr<const MikiriModel> MikiriModel::load_file(const std::string& pat
     if (!file) throw std::runtime_error("mikiri: failed to open model file '" + path + "'");
     const std::streamsize size = file.tellg();
     if (size < 8) throw std::runtime_error("mikiri: truncated model file '" + path + "'");
-    std::vector<uint8_t> buf(static_cast<size_t>(size));
+    if (static_cast<uintmax_t>(size) > std::numeric_limits<size_t>::max()) {
+        throw std::length_error("mikiri: model too large");
+    }
     file.seekg(0, std::ios::beg);
-    if (!file.read(reinterpret_cast<char*>(buf.data()), size)) {
+    uint64_t header_len;
+    if (!file.read(reinterpret_cast<char*>(&header_len), sizeof(header_len))) {
+        throw std::runtime_error("mikiri: failed reading model header '" + path + "'");
+    }
+    std::vector<uint8_t> buf;
+    const size_t offset = reserve_package(buf, static_cast<size_t>(size), header_len);
+    buf.resize(offset + static_cast<size_t>(size));
+    if (!file.read(reinterpret_cast<char*>(buf.data() + offset + 8), size - 8)) {
         throw std::runtime_error("mikiri: failed reading model file '" + path + "'");
     }
-    return load_bytes(std::move(buf));
+    return load_storage(std::move(buf), offset);
 }
 
 std::shared_ptr<const MikiriModel> MikiriModel::load_bytes(const uint8_t* data, size_t size) {
     if (!data || size < 8) throw std::runtime_error("mikiri: truncated model buffer");
-    std::vector<uint8_t> copy(data, data + size);
-    return load_bytes(std::move(copy));
+    uint64_t header_len;
+    std::memcpy(&header_len, data, sizeof(header_len));
+    std::vector<uint8_t> copy;
+    const size_t offset = reserve_package(copy, size, header_len);
+    copy.insert(copy.end(), data + 8, data + size);
+    return load_storage(std::move(copy), offset);
 }
 
 std::shared_ptr<const MikiriModel> MikiriModel::load_bytes(std::vector<uint8_t>&& buffer) {
     if (buffer.size() < 8) throw std::runtime_error("mikiri: truncated model buffer");
+    return load_storage(std::move(buffer), 0);
+}
+
+std::shared_ptr<const MikiriModel> MikiriModel::load_storage(std::vector<uint8_t>&& buffer, size_t offset) {
     std::shared_ptr<MikiriModel> model(new MikiriModel());
     model->storage_ = std::move(buffer);
-    model->parse_and_validate();
+    const uint8_t* data = model->storage_.data() + offset;
+    const size_t size = model->storage_.size() - offset;
+    model->parse_and_validate(data, size);
     Sha256 hash;
-    hash.update(model->storage_.data(), model->storage_.size());
+    hash.update(data, size);
     model->identity_ = hash.digest();
     return model;
 }
 
-void MikiriModel::parse_and_validate() {
+void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
     uint64_t header_len = 0;
-    std::memcpy(&header_len, storage_.data(), sizeof(uint64_t));
-    if (header_len == 0 || header_len > storage_.size() - 8) {
+    std::memcpy(&header_len, data, sizeof(uint64_t));
+    if (header_len == 0 || header_len > size - 8) {
         throw std::runtime_error("mikiri: invalid safetensors header length");
     }
     const size_t data_start = 8 + static_cast<size_t>(header_len);
-    const size_t payload_size = storage_.size() - data_start;
+    const size_t payload_size = size - data_start;
 
-    std::string_view header_sv(reinterpret_cast<const char*>(storage_.data() + 8), static_cast<size_t>(header_len));
+    std::string_view header_sv(reinterpret_cast<const char*>(data + 8), static_cast<size_t>(header_len));
     JsonValue header = parse_json(header_sv);
     if (!header.is_object()) throw std::runtime_error("mikiri: safetensors header must be a JSON object");
 
@@ -303,7 +327,7 @@ void MikiriModel::parse_and_validate() {
         if (static_cast<size_t>(end - begin) != expected_bytes) {
             throw std::runtime_error("mikiri: byte length mismatch for " + kv.first);
         }
-        tv.data = storage_.data() + data_start + static_cast<size_t>(begin);
+        tv.data = data + data_start + static_cast<size_t>(begin);
         tv.nbytes = expected_bytes;
         tensors_.emplace(kv.first, std::move(tv));
     }

@@ -38,4 +38,11 @@ void linear_f32(
     bool add_to_c = false
 );
 
+namespace detail {
+void linear(int32_t M, int32_t N, int32_t K, const float* A, const TensorView& B,
+            const float* bias, float* C, bool add_to_c, int32_t first_weight = -1,
+            float* relu_scratch = nullptr);
+using LinearKernel = decltype(linear);
+}
+
 }  // namespace mikiri
