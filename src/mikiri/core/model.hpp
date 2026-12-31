@@ -12,7 +12,7 @@
 
 namespace mikiri {
 
-enum class DType { F32, BF16 };
+enum class DType { F32, BF16, Packed, Quantized, Embedding };
 
 struct ActorSpec {
     int32_t layers = 0;

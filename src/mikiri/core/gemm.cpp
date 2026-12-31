@@ -28,6 +28,8 @@
 #include <immintrin.h>
 #endif
 
+#include "mikiri/core/compact_gemm.hpp"
+
 namespace mikiri {
 namespace {
 
@@ -151,16 +153,26 @@ constexpr int k_step =
 #endif
     lanes;
 
-template<int Rows, int Step, class W>
+#if defined(__AVX2__) && !defined(__AVX512F__)
+constexpr bool interleave = true;
+#else
+constexpr bool interleave = false;
+#endif
+
+template<int Rows, int Step, bool Packed, class W>
 inline void tile(int N, int K, const float* a, const W* b, const float* bias, float* c, bool add, int full) {
     Vec sums[Rows][4] = {};
     int depth = K;
     if constexpr (Step != 0) depth -= depth % Step;
+#if defined(__AVX2__) && defined(__GNUC__)
+#pragma GCC unroll 4
+#endif
     for (int k = 0; k < depth; k += lanes) {
         Vec x[Rows];
         for (int i = 0; i < Rows; ++i) x[i] = load_vec(a + static_cast<size_t>(i) * K + k);
         for (int j = 0; j < 4; ++j) {
-            const Vec w = load_vec(b + static_cast<size_t>(j) * K + k);
+            const size_t offset = Packed ? 4 * k + j * lanes : static_cast<size_t>(j) * K + k;
+            const Vec w = load_vec(b + offset);
             for (int i = 0; i < Rows; ++i) sums[i][j] = madd(x[i], w, sums[i][j]);
         }
     }
@@ -176,11 +188,11 @@ inline void tile(int N, int K, const float* a, const W* b, const float* bias, fl
     }
 }
 
-#if defined(__AVX2__) && !defined(__AVX512F__)
+#if defined(__AVX2__)
 template<class W>
 inline void prefetch_strip(const W*& next, int& remaining) {
     constexpr int line = 64 / sizeof(W);
-    constexpr int burst = 8 * line;
+    constexpr int burst = (lanes == 16 ? 24 : 8) * line;
     if (remaining < burst) return;
     for (int i = 0; i < burst; i += line) {
         _mm_prefetch(reinterpret_cast<const char*>(next + i), _MM_HINT_T0);
@@ -194,13 +206,14 @@ template<int Step, class W, class Source = W>
 void panel(int M, int N, int K, const float* A, const W* B, const float* bias, float* C,
            bool add, int columns, int full, [[maybe_unused]] const Source* next = nullptr,
            [[maybe_unused]] int remaining = 0) {
+    constexpr bool packed = interleave && Step == 0 && sizeof(W) == 4 && sizeof(Source) == 2;
     int m = 0;
     for (; m <= M - tile_rows; m += tile_rows) {
-#if defined(__AVX2__) && !defined(__AVX512F__)
+#if defined(__AVX2__)
         if constexpr (Step == 0 && sizeof(W) == 4) prefetch_strip(next, remaining);
 #endif
         for (int j = 0; j < columns; j += 4) {
-            tile<tile_rows, Step>(N, K, A + static_cast<size_t>(m) * K, B + static_cast<size_t>(j) * K,
+            tile<tile_rows, Step, packed>(N, K, A + static_cast<size_t>(m) * K, B + static_cast<size_t>(j) * K,
                                   bias ? bias + j : nullptr, C + static_cast<size_t>(m) * N + j, add, full - m);
         }
     }
@@ -211,9 +224,9 @@ void panel(int M, int N, int K, const float* A, const W* B, const float* bias, f
         const float* offset = bias ? bias + j : nullptr;
         float* c = C + static_cast<size_t>(m) * N + j;
         switch (M - m) {
-            case 3: tile<3, Step>(N, K, a, b, offset, c, add, full - m); break;
-            case 2: tile<2, Step>(N, K, a, b, offset, c, add, full - m); break;
-            case 1: tile<1, Step>(N, K, a, b, offset, c, add, full - m); break;
+            case 3: tile<3, Step, packed>(N, K, a, b, offset, c, add, full - m); break;
+            case 2: tile<2, Step, packed>(N, K, a, b, offset, c, add, full - m); break;
+            case 1: tile<1, Step, packed>(N, K, a, b, offset, c, add, full - m); break;
         }
     }
 }
@@ -291,10 +304,20 @@ void blocks(int M, int N, int K, const float* A, const W* B, const float* bias, 
             };
             if constexpr (sizeof(W) == 2) {
                 if (K <= max_panel / 4 && rows >= 6) {
-                    int i = 0;
-                    for (; i <= count * K - lanes; i += lanes) store_vec(weights + i, load_vec(b + i));
-                    if constexpr (Partial) {
-                        for (; i < count * K; ++i) weights[i] = scalar(b[i]);
+                    if constexpr (interleave && !Partial) {
+                        for (int j = 0; j < count; j += 4) {
+                            for (int k = 0; k < K; k += lanes) {
+                                for (int r = 0; r < 4; ++r) {
+                                    store_vec(weights + j * K + 4 * k + r * lanes, load_vec(b + (j + r) * K + k));
+                                }
+                            }
+                        }
+                    } else {
+                        int i = 0;
+                        for (; i <= count * K - lanes; i += lanes) store_vec(weights + i, load_vec(b + i));
+                        if constexpr (Partial) {
+                            for (; i < count * K; ++i) weights[i] = scalar(b[i]);
+                        }
                     }
                     project(weights);
                     continue;
@@ -542,6 +565,63 @@ void neon_rows(
     }
 }
 
+template<int Rows>
+inline void neon_panel(int N, int K, const float* a, const float* b, const float* bias,
+                       float* c, bool add) {
+    float32x4_t sums[Rows][4] = {};
+    for (int k = 0; k < K; k += 4) {
+        float32x4_t x[Rows];
+        for (int r = 0; r < Rows; ++r) x[r] = vld1q_f32(a + r * K + k);
+        for (int j = 0; j < 4; ++j) {
+            const auto w = vld1q_f32(b + k * 4 + j * 4);
+            for (int r = 0; r < Rows; ++r) sums[r][j] = vfmaq_f32(sums[r][j], x[r], w);
+        }
+    }
+    const auto offset = bias ? vld1q_f32(bias) : vdupq_n_f32(0.f);
+    for (int r = 0; r < Rows; ++r) {
+        const auto lo = vpaddq_f32(sums[r][0], sums[r][1]);
+        const auto hi = vpaddq_f32(sums[r][2], sums[r][3]);
+        auto dots = vaddq_f32(vpaddq_f32(lo, hi), offset);
+        if (add) dots = vaddq_f32(vld1q_f32(c + static_cast<size_t>(r) * N), dots);
+        vst1q_f32(c + static_cast<size_t>(r) * N, dots);
+    }
+}
+
+template<int Rows>
+inline void neon_strip(int& m, int M, int count, int N, int K, const float* A, const float* panel,
+                       const float* bias, float* C, bool add) {
+    for (; m <= M - Rows; m += Rows) {
+        for (int j = 0; j < count; j += 4) {
+            neon_panel<Rows>(N, K, A + static_cast<size_t>(m) * K, panel + j * K, bias ? bias + j : nullptr,
+                             C + static_cast<size_t>(m) * N + j, add);
+        }
+    }
+}
+
+template<class W>
+void neon_blocks(int M, int N, int K, const float* A, const typename W::Element* B,
+                 const float* bias, float* C, bool add) {
+    alignas(64) float panel[8192];
+    const int cols = K > 8192 / 8 ? 4 : 8;
+    for (int n = 0; n < N;) {
+        const auto* b = B + static_cast<size_t>(n) * K;
+        const int count = std::min(cols, N - n);
+        for (int j = 0; j < count; j += 4) {
+            for (int k = 0; k < K; k += 4) {
+                for (int i = 0; i < 4; ++i) {
+                    vst1q_f32(panel + j * K + 4 * k + 4 * i, W::load(b + (j + i) * K + k));
+                }
+            }
+        }
+        int m = 0;
+        const float* offset = bias ? bias + n : nullptr;
+        neon_strip<6>(m, M, count, N, K, A, panel, offset, C + n, add);
+        neon_strip<3>(m, M, count, N, K, A, panel, offset, C + n, add);
+        neon_strip<1>(m, M, count, N, K, A, panel, offset, C + n, add);
+        n += count;
+    }
+}
+
 template<class W>
 void neon_gemm(
     int32_t M, int32_t N, int32_t K,
@@ -776,16 +856,23 @@ void linear_f32(
     detail::linear(M, N, K, A, B, bias, C, add_to_c);
 }
 #define MIKIRI_GEMM detail::linear
+#define MIKIRI_PROJECT detail::project
+#else
+#define MIKIRI_PROJECT MIKIRI_GEMM
 #endif
 
-void MIKIRI_GEMM(
+void MIKIRI_PROJECT(
     int32_t M, int32_t N, int32_t K,
     const float* A, const TensorView& B, const float* bias, float* C, bool add_to_c,
-    int32_t first_weight, [[maybe_unused]] float* relu_scratch
+    int32_t first_weight, [[maybe_unused]] float* relu_scratch, float rms_eps
 ) {
     if (B.shape.size() != 2 || B.shape[1] != K ||
         (first_weight < 0 ? B.shape[0] != N : static_cast<int64_t>(first_weight) + N > B.shape[0])) {
         throw std::runtime_error("mikiri: linear_f32 weight shape mismatch");
+    }
+    if (B.dtype == DType::Quantized) {
+        compact::linear(M, N, K, A, B, bias, C, add_to_c, std::max(0, first_weight), relu_scratch, rms_eps);
+        return;
     }
     if (B.dtype != DType::BF16 && B.dtype != DType::F32) {
         throw std::runtime_error("mikiri: unsupported weight dtype in linear_f32");
@@ -806,11 +893,25 @@ void MIKIRI_GEMM(
     if (B.dtype == DType::BF16) simd_gemm(M, N, K, A, B.bf16() + offset, bias, C, add_to_c);
     else simd_gemm(M, N, K, A, B.f32() + offset, bias, C, add_to_c);
 #elif defined(__aarch64__) && defined(__ARM_NEON)
+#if !MIKIRI_ACCELERATE
+    if (M >= 6 && N > 0 && N % 4 == 0 && K > 0 && K <= 2048 && K % 4 == 0) {
+        if (B.dtype == DType::BF16) neon_blocks<BF16Weights>(M, N, K, A, B.bf16() + offset, bias, C, add_to_c);
+        else neon_blocks<F32Weights>(M, N, K, A, B.f32() + offset, bias, C, add_to_c);
+        return;
+    }
+#endif
     project_rows(M, N, K, A, B, bias, C, add_to_c, offset);
 #else
     if (B.dtype == DType::BF16) ordered_gemm(M, N, K, A, B.bf16() + offset, bias, C, add_to_c);
     else ordered_gemm(M, N, K, A, B.f32() + offset, bias, C, add_to_c);
 #endif
+}
+
+void MIKIRI_GEMM(
+    int32_t M, int32_t N, int32_t K, const float* A, const TensorView& B, const float* bias,
+    float* C, bool add_to_c, int32_t first_weight, float* relu_scratch
+) {
+    MIKIRI_PROJECT(M, N, K, A, B, bias, C, add_to_c, first_weight, relu_scratch, 0.0f);
 }
 
 }  // namespace mikiri

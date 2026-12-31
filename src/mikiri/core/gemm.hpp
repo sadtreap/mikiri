@@ -43,6 +43,9 @@ void linear(int32_t M, int32_t N, int32_t K, const float* A, const TensorView& B
             const float* bias, float* C, bool add_to_c, int32_t first_weight = -1,
             float* relu_scratch = nullptr);
 using LinearKernel = decltype(linear);
+void project(int32_t M, int32_t N, int32_t K, const float* A, const TensorView& B,
+             const float* bias, float* C, bool add_to_c, int32_t first_weight,
+             float* relu_scratch, float rms_eps);
 }
 
 }  // namespace mikiri

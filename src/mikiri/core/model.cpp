@@ -1,5 +1,6 @@
 #include "mikiri/core/model.hpp"
 #include "mikiri/core/json_lite.hpp"
+#include "mikiri/core/compact.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -12,7 +13,7 @@ namespace mikiri {
 namespace {
 
 inline size_t dtype_bytes(DType dt) {
-    return dt == DType::F32 ? 4 : 2;
+    return dt == DType::Packed ? 1 : dt == DType::F32 ? 4 : 2;
 }
 
 DType parse_tensor_dtype(const std::string& tag) {
@@ -64,7 +65,7 @@ TensorView require_tensor(
     if (tv.shape != exp) {
         throw std::runtime_error("mikiri: wrong shape for tensor '" + name + "'");
     }
-    validate_finite(name, tv);
+    if (tv.dtype == DType::F32 || tv.dtype == DType::BF16) validate_finite(name, tv);
     return tv;
 }
 
@@ -96,7 +97,7 @@ size_t reserve_package(std::vector<uint8_t>& storage, size_t size, uint64_t head
     storage.reserve(size + mask);
     storage.resize(sizeof(header_len));
     const auto payload = reinterpret_cast<uintptr_t>(storage.data()) + sizeof(header_len) + header_len;
-    const size_t offset = -payload & mask;
+    const size_t offset = (uint64_t{0} - payload) & mask;
     storage.resize(offset + sizeof(header_len));
     std::memcpy(storage.data() + offset, &header_len, sizeof(header_len));
     return offset;
@@ -143,13 +144,13 @@ std::shared_ptr<const MikiriModel> MikiriModel::load_bytes(std::vector<uint8_t>&
 
 std::shared_ptr<const MikiriModel> MikiriModel::load_storage(std::vector<uint8_t>&& buffer, size_t offset) {
     std::shared_ptr<MikiriModel> model(new MikiriModel());
-    model->storage_ = std::move(buffer);
-    const uint8_t* data = model->storage_.data() + offset;
-    const size_t size = model->storage_.size() - offset;
+    const uint8_t* data = buffer.data() + offset;
+    const size_t size = buffer.size() - offset;
     model->parse_and_validate(data, size);
     Sha256 hash;
     hash.update(data, size);
     model->identity_ = hash.digest();
+    if (model->storage_.empty()) model->storage_ = std::move(buffer);
     return model;
 }
 
@@ -171,6 +172,7 @@ void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
     if (!meta.has("mikiri")) throw std::runtime_error("mikiri: missing __metadata__.mikiri");
     JsonValue m = parse_json(meta.at("mikiri").as_string("mikiri metadata"));
 
+    const bool packed = m.has("packing") && m.at("packing").as_string("packing") == "mikiri_q_v1";
     manifest_.schema = m.at("schema").as_string("schema");
     if (manifest_.schema != "mikiri_v1") {
         throw std::runtime_error("mikiri: unsupported schema '" + manifest_.schema + "'");
@@ -213,6 +215,13 @@ void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
                 static_cast<int64_t>(as.global_actions) !=
             static_cast<int64_t>(as.actions)) {
         throw std::runtime_error("mikiri: invalid actor geometry in manifest");
+    }
+
+    constexpr int32_t bound = std::numeric_limits<int32_t>::max();
+    if (as.spatial_heads > bound / 3 / as.spatial_head_dim ||
+        as.temporal_heads + 2LL * as.temporal_kv_heads > bound / as.temporal_head_dim ||
+        as.temporal_kv_heads > bound / as.keys) {
+        throw std::runtime_error("mikiri: actor geometry exceeds index range");
     }
 
     const JsonValue& r = m.at("riichi");
@@ -291,7 +300,9 @@ void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
             o.at("temperature_outputs").as_i32("outcome.temperature_outputs") != 1 ||
             os.width <= 0 || (os.width % 2) != 0 || os.ffn_width <= 0 ||
             (os.ffn_kind != "swiglu" && os.ffn_kind != "relu2") ||
-            os.ending_classes <= 0 || os.opponents != rs.players - 1 || os.tile_danger_classes <= 0) {
+            os.ending_classes <= 0 || os.opponents != rs.players - 1 || os.tile_danger_classes <= 0 ||
+            os.ending_classes > bound / as.actions || os.tile_danger_classes > bound / 2 / os.opponents ||
+            (os.ffn_kind == "swiglu" && os.ffn_width > bound / 2)) {
             throw std::runtime_error("mikiri: invalid outcome decoder manifest");
         }
     }
@@ -301,7 +312,8 @@ void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
         if (kv.first == "__metadata__") continue;
         const JsonValue& entry = kv.second;
         TensorView tv;
-        tv.dtype = parse_tensor_dtype(entry.at("dtype").as_string("tensor.dtype"));
+        const auto& type = entry.at("dtype").as_string("tensor.dtype");
+        tv.dtype = packed && type == "U8" ? DType::Packed : parse_tensor_dtype(type);
         int64_t numel = 1;
         for (const auto& dim_val : entry.at("shape").as_array("tensor.shape")) {
             int64_t d = dim_val.as_i64("tensor.shape[]");
@@ -316,7 +328,7 @@ void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
         if (offs.size() != 2) throw std::runtime_error("mikiri: data_offsets must have 2 elements");
         int64_t begin = offs[0].as_i64("data_offsets[0]");
         int64_t end = offs[1].as_i64("data_offsets[1]");
-        if (begin < 0 || end < begin || static_cast<size_t>(end) > payload_size) {
+        if (begin < 0 || end < begin || static_cast<uint64_t>(end) > payload_size) {
             throw std::runtime_error("mikiri: data_offsets out of bounds for " + kv.first);
         }
         const size_t elem_size = dtype_bytes(tv.dtype);
@@ -334,8 +346,17 @@ void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
 
     // Bind and validate all required actor tensors.
     const DType md = manifest_.matrix_dtype;
-    actor_embed_cell = require_tensor(tensors_, "actor.embed.cell", DType::F32, {as.cell_vocab, as.width});
+    if (packed) {
+        if (md != DType::BF16 || (has_outcome() && manifest_.outcome.ffn_kind != "relu2")) {
+            throw std::runtime_error("mikiri: invalid packed model configuration");
+        }
+        detail::unpack_tensors(tensors_, storage_, payload_size);
+    }
+    const DType block_type = packed ? DType::Quantized : md;
+    const DType embedding_type = packed ? DType::Embedding : DType::F32;
+    actor_embed_cell = require_tensor(tensors_, "actor.embed.cell", embedding_type, {as.cell_vocab, as.width});
     actor_embed_key = require_tensor(tensors_, "actor.embed.key", DType::F32, {as.keys, as.width});
+    if (static_cast<size_t>(as.layers) > tensors_.size()) throw std::runtime_error("mikiri: missing actor layers");
     actor_blocks.resize(static_cast<size_t>(as.layers));
     const int64_t t_q = as.temporal_q_dim();
     const int64_t t_kv = as.temporal_kv_dim();
@@ -343,24 +364,32 @@ void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
     for (int32_t i = 0; i < as.layers; ++i) {
         const std::string p = "actor.blocks." + std::to_string(i) + ".";
         ActorBlockWeights& b = actor_blocks[static_cast<size_t>(i)];
-        b.pre_spatial_qkv = require_tensor(tensors_, p + "pre_spatial.qkv.weight", md, {3 * s_d, as.width});
-        b.pre_spatial_output = require_tensor(tensors_, p + "pre_spatial.output.weight", md, {as.width, s_d});
+        b.pre_spatial_qkv = require_tensor(tensors_, p + "pre_spatial.qkv.weight", block_type, {3 * s_d, as.width});
+        b.pre_spatial_output = require_tensor(tensors_, p + "pre_spatial.output.weight", block_type, {as.width, s_d});
         b.pre_spatial_q_norm = require_tensor(tensors_, p + "pre_spatial.q_norm", DType::F32, {as.spatial_head_dim});
         b.pre_spatial_k_norm = require_tensor(tensors_, p + "pre_spatial.k_norm", DType::F32, {as.spatial_head_dim});
-        b.pre_ffn_up = require_tensor(tensors_, p + "pre_ffn.up.weight", md, {as.ffn_width, as.width});
-        b.pre_ffn_down = require_tensor(tensors_, p + "pre_ffn.down.weight", md, {as.width, as.ffn_width});
-        b.temporal_qkv = require_tensor(tensors_, p + "temporal.qkv.weight", md, {t_q + 2 * t_kv, as.width});
-        b.temporal_output = require_tensor(tensors_, p + "temporal.output.weight", md, {as.width, t_q});
+        auto hidden_width = [&](const std::string& name) {
+            if (!packed) return as.ffn_width;
+            const auto& shape = tensors_.at(p + name + ".up.weight").shape;
+            if (shape.size() != 2 || shape[0] <= 0 || shape[0] > as.ffn_width) {
+                throw std::runtime_error("mikiri: invalid packed FFN width");
+            }
+            return static_cast<int32_t>(shape[0]);
+        };
+        b.pre_ffn_up = require_tensor(tensors_, p + "pre_ffn.up.weight", block_type, {hidden_width("pre_ffn"), as.width});
+        b.pre_ffn_down = require_tensor(tensors_, p + "pre_ffn.down.weight", block_type, {as.width, hidden_width("pre_ffn")});
+        b.temporal_qkv = require_tensor(tensors_, p + "temporal.qkv.weight", block_type, {t_q + 2 * t_kv, as.width});
+        b.temporal_output = require_tensor(tensors_, p + "temporal.output.weight", block_type, {as.width, t_q});
         b.temporal_q_norm = require_tensor(tensors_, p + "temporal.q_norm", DType::F32, {as.temporal_head_dim});
         b.temporal_k_norm = require_tensor(tensors_, p + "temporal.k_norm", DType::F32, {as.temporal_head_dim});
-        b.mid_ffn_up = require_tensor(tensors_, p + "mid_ffn.up.weight", md, {as.ffn_width, as.width});
-        b.mid_ffn_down = require_tensor(tensors_, p + "mid_ffn.down.weight", md, {as.width, as.ffn_width});
-        b.post_spatial_qkv = require_tensor(tensors_, p + "post_spatial.qkv.weight", md, {3 * s_d, as.width});
-        b.post_spatial_output = require_tensor(tensors_, p + "post_spatial.output.weight", md, {as.width, s_d});
+        b.mid_ffn_up = require_tensor(tensors_, p + "mid_ffn.up.weight", block_type, {hidden_width("mid_ffn"), as.width});
+        b.mid_ffn_down = require_tensor(tensors_, p + "mid_ffn.down.weight", block_type, {as.width, hidden_width("mid_ffn")});
+        b.post_spatial_qkv = require_tensor(tensors_, p + "post_spatial.qkv.weight", block_type, {3 * s_d, as.width});
+        b.post_spatial_output = require_tensor(tensors_, p + "post_spatial.output.weight", block_type, {as.width, s_d});
         b.post_spatial_q_norm = require_tensor(tensors_, p + "post_spatial.q_norm", DType::F32, {as.spatial_head_dim});
         b.post_spatial_k_norm = require_tensor(tensors_, p + "post_spatial.k_norm", DType::F32, {as.spatial_head_dim});
-        b.post_ffn_up = require_tensor(tensors_, p + "post_ffn.up.weight", md, {as.ffn_width, as.width});
-        b.post_ffn_down = require_tensor(tensors_, p + "post_ffn.down.weight", md, {as.width, as.ffn_width});
+        b.post_ffn_up = require_tensor(tensors_, p + "post_ffn.up.weight", block_type, {hidden_width("post_ffn"), as.width});
+        b.post_ffn_down = require_tensor(tensors_, p + "post_ffn.down.weight", block_type, {as.width, hidden_width("post_ffn")});
     }
     actor_output_norm = require_tensor(tensors_, "actor.output_norm", DType::F32, {as.width});
     actor_readout_tile_w = require_tensor(tensors_, "actor.readout.tile.weight", md, {as.tile_families, as.width});
@@ -374,28 +403,28 @@ void MikiriModel::parse_and_validate(const uint8_t* data, size_t size) {
     // Bind and validate optional outcome decoder tensors.
     if (manifest_.outcome.present) {
         const OutcomeSpec& os = manifest_.outcome;
-        outcome_embed_cell = require_tensor(tensors_, "outcome.embed.cell", DType::F32, {as.cell_vocab, os.width});
+        outcome_embed_cell = require_tensor(tensors_, "outcome.embed.cell", embedding_type, {as.cell_vocab, os.width});
         outcome_embed_key = require_tensor(tensors_, "outcome.embed.key", DType::F32, {as.keys, os.width});
         outcome_blocks.resize(static_cast<size_t>(as.layers));
         for (int32_t i = 0; i < as.layers; ++i) {
             const std::string p = "outcome.blocks." + std::to_string(i) + ".";
             OutcomeBlockWeights& b = outcome_blocks[static_cast<size_t>(i)];
-            b.temporal_query = require_tensor(tensors_, p + "temporal.query.weight", md, {t_q, os.width});
-            b.temporal_output = require_tensor(tensors_, p + "temporal.output.weight", md, {os.width, t_q});
-            b.spatial_query = require_tensor(tensors_, p + "spatial.query.weight", md, {s_d, os.width});
-            b.spatial_output = require_tensor(tensors_, p + "spatial.output.weight", md, {os.width, s_d});
+            b.temporal_query = require_tensor(tensors_, p + "temporal.query.weight", block_type, {t_q, os.width});
+            b.temporal_output = require_tensor(tensors_, p + "temporal.output.weight", block_type, {os.width, t_q});
+            b.spatial_query = require_tensor(tensors_, p + "spatial.query.weight", block_type, {s_d, os.width});
+            b.spatial_output = require_tensor(tensors_, p + "spatial.output.weight", block_type, {os.width, s_d});
             if (os.qk_norm) {
                 b.temporal_q_norm = require_tensor(tensors_, p + "temporal.q_norm", DType::F32, {as.temporal_head_dim});
                 b.spatial_q_norm = require_tensor(tensors_, p + "spatial.q_norm", DType::F32, {as.spatial_head_dim});
             }
             if (os.ffn_kind == "swiglu") {
-                b.ffn_gate_value = require_tensor(tensors_, p + "ffn.gate_value.weight", md, {2 * os.ffn_width, os.width});
+                b.ffn_gate_value = require_tensor(tensors_, p + "ffn.gate_value.weight", block_type, {2 * os.ffn_width, os.width});
                 b.ffn_gate_value_bias = optional_tensor(tensors_, p + "ffn.gate_value.bias", DType::F32, {2 * os.ffn_width});
-                b.ffn_output = require_tensor(tensors_, p + "ffn.output.weight", md, {os.width, os.ffn_width});
+                b.ffn_output = require_tensor(tensors_, p + "ffn.output.weight", block_type, {os.width, os.ffn_width});
                 b.ffn_output_bias = optional_tensor(tensors_, p + "ffn.output.bias", DType::F32, {os.width});
             } else {
-                b.ffn_up = require_tensor(tensors_, p + "ffn.up.weight", md, {os.ffn_width, os.width});
-                b.ffn_down = require_tensor(tensors_, p + "ffn.down.weight", md, {os.width, os.ffn_width});
+                b.ffn_up = require_tensor(tensors_, p + "ffn.up.weight", block_type, {os.ffn_width, os.width});
+                b.ffn_down = require_tensor(tensors_, p + "ffn.down.weight", block_type, {os.width, os.ffn_width});
             }
         }
         outcome_output_norm = require_tensor(tensors_, "outcome.output_norm", DType::F32, {os.width});
