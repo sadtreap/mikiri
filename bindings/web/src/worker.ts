@@ -192,10 +192,13 @@ export class MikiriWorkerController {
       throw new Error("mikiri: init requires either modelUrl or modelBytes");
     }
 
-    const pkg = parseMikiriPackage(rawBytes);
+    const pkg = parseMikiriPackage(rawBytes, true);
     this.manifest = pkg.manifest;
 
     const pref = options.backend ?? "auto";
+    if (!pkg.tensors && (!options.wasmUrl || (pref !== "auto" && pref !== "wasm"))) {
+      throw new Error("mikiri: packed weights require wasmUrl and the wasm or auto backend");
+    }
 
     // Load WASM module (used for MJAI encoding in WASM, WebGPU, and hybrid reference modes).
     if (options.wasmUrl) {
@@ -225,6 +228,12 @@ export class MikiriWorkerController {
         this.wasmModelPtr, options.seat, options.eastOnly ? 1 : 0, botPtr, options.topK ?? 8,
       ));
       if (!this.wasmSessionPtr) throw new Error(this.wasmLastError());
+    }
+
+    if (!pkg.tensors) {
+      this.backendKind = "wasm";
+      this.post({ id: reqId, ok: true, kind: "init", backend: this.backendKind, manifest: pkg.manifest });
+      return;
     }
 
     if (pref === "reference") {

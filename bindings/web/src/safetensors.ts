@@ -63,6 +63,7 @@ export interface MikiriManifest {
   riichi: RiichiManifest;
   outcome: OutcomeManifest | null;
   source_sha256?: string | null;
+  packing?: string;
 }
 
 export interface TensorRecord {
@@ -342,7 +343,11 @@ function validateManifestAndTensors(manifest: MikiriManifest, tensors: Map<strin
 /**
  * Parses and strictly validates a `.mikiri` Safetensors `ArrayBuffer`.
  */
-export function parseMikiriPackage(buffer: ArrayBuffer | Uint8Array): ParsedMikiriPackage {
+export function parseMikiriPackage(buffer: ArrayBuffer | Uint8Array): ParsedMikiriPackage;
+export function parseMikiriPackage(buffer: ArrayBuffer | Uint8Array, deferPackedValidation: true):
+  ParsedMikiriPackage | { manifest: MikiriManifest; tensors: null };
+export function parseMikiriPackage(buffer: ArrayBuffer | Uint8Array, deferPackedValidation = false):
+  ParsedMikiriPackage | { manifest: MikiriManifest; tensors: null } {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   if (bytes.byteLength < 8) {
     throw new Error("mikiri_v1: truncated file (fewer than 8 bytes)");
@@ -363,6 +368,10 @@ export function parseMikiriPackage(buffer: ArrayBuffer | Uint8Array): ParsedMiki
     throw new Error("mikiri_v1: missing __metadata__.mikiri contract");
   }
   const manifest = JSON.parse(meta.mikiri) as MikiriManifest;
+  if (manifest?.packing === "mikiri_q_v1") {
+    if (!deferPackedValidation) throw new Error("mikiri: packed weights require the WASM backend");
+    return { manifest, tensors: null };
+  }
 
   const tensors = new Map<string, TensorRecord>();
   for (const [name, entryRaw] of Object.entries(rawHeader)) {
